@@ -1,0 +1,4 @@
+/results
+/CCD
+__pycache__/
+*.py[cod]
