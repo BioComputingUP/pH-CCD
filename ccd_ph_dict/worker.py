@@ -180,7 +180,6 @@ def _count_incomplete_h_geometry_entries(
                 or h_entry.get("bond_angle_deg") is None
                 or h_entry.get("dihedral_ref_atom") is None
                 or h_entry.get("dihedral_deg") is None
-                or h_entry.get("dihedral_defined") is not True
             ):
                 partial_count += 1
         missing_count += max(_expected_hydrogen_count(state, comp) - emitted_count, 0)

@@ -46,7 +46,7 @@ def rdkit_atom_name_for_export(
     serial: int,
     overrides: Optional[Dict[int, str]] = None,
 ) -> str:
-    """Return the normalized atom name used for mmCIF export and PyMOL lookup."""
+    """Return the normalized atom name used for mmCIF export."""
     if overrides and atom.GetIdx() in overrides:
         return normalize_ccd_atom_name(overrides[atom.GetIdx()])
     if atom.HasProp("ccd_name"):

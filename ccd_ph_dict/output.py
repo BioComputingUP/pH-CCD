@@ -10,19 +10,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from rdkit import Chem
 
-from .constants import (
-    DeviationCode,
-    ProtonationSource,
-)
-from .geometry import assign_h_names_ccd_style
+from .constants import ProtonationSource
+from .geometry import assign_h_names_ccd_style, build_rdkit_geometry_entries
 from .hbond import compute_charge_summary_from_ccd, compute_formal_charge_atoms_ccd
 from .models import CCDCompound
-from .pymol_geometry import (
-    PyMOLGeometryError,
-    _PYMOL_AVAILABLE,
-    extract_fixed_ccd_pymol_geometry_and_hbond,
-    measure_geometry_from_cif_pymol,
-)
+from .pymol_geometry import extract_fixed_ccd_pymol_geometry_and_hbond
 from .routing import ProcessingRecoveryKind
 from .utils import normalize_ccd_atom_name, state_id_from_text
 
@@ -308,19 +300,23 @@ def _build_one_state_record(
             f"Accepted state {state_id} is missing its required conformer"
         )
 
-    molH_visual = pick.molH
+    molH = pick.molH
     hidx_to_name = assign_h_names_ccd_style(
-        molH_visual, processor.ccd_heavy_to_hnames, processor.forbidden_ids
+        molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids
     )
-    all_h_entries = _measure_geometry(
-        processor,
-        molH_visual,
-        hidx_to_name,
-        state_id,
-        final_state_id,
-        smiles,
-        protonation_source,
-        pick.method,
+    all_h_entries = build_rdkit_geometry_entries(molH, hidx_to_name)
+    processor.visual_debug.mol3d(
+        f"state_{final_state_id}_rdkit_geometry",
+        molH,
+        metadata={
+            "internal_state_id": state_id,
+            "final_json_state_id": final_state_id,
+            "smiles_canonical": smiles,
+            "protonation_source": protonation_source,
+            "conformer_method": pick.method,
+        },
+        name_overrides={idx: name for idx, (name, _) in hidx_to_name.items()},
+        state_id=final_state_id,
     )
     conformer_info = {
         "embed_method": pick.method,
@@ -375,72 +371,3 @@ def _csv_atom_prop(state_mol: Chem.Mol, prop_name: str) -> List[str]:
         if value.strip()
     }
     return sorted(values)
-
-
-def _measure_geometry(
-    processor: "CompoundProcessor",
-    molH_visual: Chem.Mol,
-    hidx_to_name: Dict[int, tuple[str, str]],
-    state_id: str,
-    final_state_id: str,
-    smiles: str,
-    protonation_source: str,
-    conformer_method: str,
-) -> List[dict]:
-    def emit_rdkit_fallback_checkpoint(reason: str) -> None:
-        processor.visual_debug.mol3d(
-            f"state_{final_state_id}_rdkit_geometry_fallback",
-            molH_visual,
-            compound_id=processor.comp.ccd_id,
-            metadata={
-                "internal_state_id": state_id,
-                "final_json_state_id": final_state_id,
-                "smiles_canonical": smiles,
-                "protonation_source": protonation_source,
-                "conformer_method": conformer_method,
-                "fallback_reason": reason,
-            },
-            name_overrides={
-                h_idx: h_name for h_idx, (h_name, _) in hidx_to_name.items()
-            },
-            state_id=final_state_id,
-        )
-
-    if not _PYMOL_AVAILABLE:
-        processor._warn_deviation(
-            DeviationCode.PYMOL_UNAVAILABLE_RDKIT_GEOMETRY,
-            "PyMOL is unavailable; using RDKit geometry fallback",
-        )
-        emit_rdkit_fallback_checkpoint("pymol_unavailable")
-        return processor._build_rdkit_geometry_entries(molH_visual, hidx_to_name)
-
-    try:
-        entries = measure_geometry_from_cif_pymol(
-            molH=molH_visual,
-            compound_id=processor.comp.ccd_id,
-            state_id=state_id,
-            visual_state_id=final_state_id,
-            smiles_canonical=smiles,
-            protonation_source=protonation_source,
-            conformer_method=conformer_method,
-            hidx_to_name=hidx_to_name,
-            logger=processor.logger,
-            visual_debug=processor.visual_debug,
-        )
-        has_explicit_h = any(atom.GetAtomicNum() == 1 for atom in molH_visual.GetAtoms())
-        if has_explicit_h and not entries:
-            raise PyMOLGeometryError("PyMOL returned no hydrogen geometry entries")
-        return entries
-    except PyMOLGeometryError as exc:
-        processor._warn_deviation(
-            DeviationCode.PYMOL_CMDEXCEPTION_RDKIT_GEOMETRY,
-            "PyMOL geometry measurement failed; falling back to RDKit geometry",
-        )
-        processor.logger.debug(
-            "%s %s: PyMOL geometry failure detail: %s",
-            processor.comp.ccd_id,
-            state_id,
-            exc,
-        )
-        emit_rdkit_fallback_checkpoint("pymol_geometry_failed")
-        return processor._build_rdkit_geometry_entries(molH_visual, hidx_to_name)

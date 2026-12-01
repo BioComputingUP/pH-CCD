@@ -1,8 +1,4 @@
-"""
-PyMOL-based geometry extraction.
-When PyMOL is available, hydrogen geometry (bond length, bond angle, dihedral)
-is measured from structures loaded into PyMOL.
-"""
+"""Extract hydrogen geometry and donor/acceptor flags for fixed CCD states."""
 
 from __future__ import annotations
 
@@ -13,22 +9,21 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 
 from rdkit import Chem
 
+from .geometry import blank_h_geometry_entry, select_best_h_geometry_entry
 from .hbond import augment_special_acceptors_from_comp
 from .models import CCDCompound
 from .utils import (
     is_hydrogen_symbol,
     normalize_ccd_atom_name,
     normalize_element_symbol,
-    rdkit_atom_name_for_export,
     selected_ccd_coordinate_attr,
     sha1_hex,
 )
-from .visual_debug import write_ccd_comp_to_mmcif, write_rdkit_mol_to_mmcif
+from .visual_debug import write_ccd_comp_to_mmcif
 
 if TYPE_CHECKING:
     from .visual_debug import VisualDebugSession
 
-# PyMOL is not mandatory. When missing, the script falls back to RDKit for geometry.
 pymol_cmd: Any
 try:
     from pymol import cmd as pymol_cmd
@@ -38,22 +33,12 @@ except Exception:
     _PYMOL_AVAILABLE = False
 
 
-# EXCEPTIONS
-
-class PyMOLGeometryError(RuntimeError):
-    """Raised when PyMOL geometry extraction cannot produce usable output."""
-
-
 # LOW-LEVEL PYMOL HELPERS
 
-def _pymol_heavy_neighbors_of(atom_index: int, obj_name: Optional[str] = None) -> list:
+def _pymol_heavy_neighbors_of(atom_index: int, obj_name: str) -> list:
     """Return the heavy-atom neighbours of atom_index in a loaded PyMOL object."""
-    if obj_name:
-        scope = f"({obj_name}) and ! hydrogens"
-        atom_sel = f"({obj_name}) and idx. {atom_index}"
-    else:
-        scope = "! hydrogens"
-        atom_sel = f"idx. {atom_index}"
+    scope = f"({obj_name}) and ! hydrogens"
+    atom_sel = f"({obj_name}) and idx. {atom_index}"
     atoms = pymol_cmd.get_model(f"{scope} and nbr. ({atom_sel})").atom
     if atoms:
         return atoms
@@ -123,9 +108,7 @@ def _measure_best_pymol_geometry_for_h_given_a(
     Candidates are traversed in deterministic priority order. The first supplied B
     remains the winner when it already produces an equally complete result.
     """
-    from .geometry import select_best_h_geometry_entry
-
-    base_entry = _blank_h_entry(h_name, name_source)
+    base_entry = blank_h_geometry_entry(h_name, name_source)
     base_entry["bonded_atom"] = a_name
 
     if h_idx is None or a_idx is None:
@@ -205,7 +188,7 @@ def _bond_only_pymol_h_entry(
     name_source: str,
     h_idx: Optional[int],
 ) -> dict:
-    h_entry = _blank_h_entry(h_name, name_source)
+    h_entry = blank_h_geometry_entry(h_name, name_source)
     if h_idx is None:
         return h_entry
     first = _sorted_pymol_heavy_neighbors_of(
@@ -233,10 +216,8 @@ def _measure_loaded_pymol_h_entry(
     h_name: str,
     name_source: str,
     h_idx: Optional[int],
-    on_missing_heavy_neighbor: Optional[Callable[[str], None]] = None,
-    on_missing_angle_neighbor: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    h_entry = _blank_h_entry(h_name, name_source)
+    h_entry = blank_h_geometry_entry(h_name, name_source)
     if h_idx is None:
         return h_entry
 
@@ -244,8 +225,6 @@ def _measure_loaded_pymol_h_entry(
         int(h_idx), obj_name, exclude_indices=set()
     )
     if not first:
-        if on_missing_heavy_neighbor is not None:
-            on_missing_heavy_neighbor(h_name)
         return h_entry
 
     at1 = first[0]
@@ -255,8 +234,6 @@ def _measure_loaded_pymol_h_entry(
         a_idx, obj_name, exclude_indices=set()
     )
     if not b_atoms:
-        if on_missing_angle_neighbor is not None:
-            on_missing_angle_neighbor(str(at1.name))
         return _bond_only_pymol_h_entry(
             obj_name=obj_name,
             h_name=h_name,
@@ -288,9 +265,6 @@ def _measure_loaded_pymol_geometry_entries(
     obj_name: str,
     h_specs: Sequence[Tuple[str, Optional[int], str]],
     heavy_atom_count: int,
-    warn_if_dihedral_missing: Optional[Callable[[dict], None]] = None,
-    on_missing_heavy_neighbor: Optional[Callable[[str], None]] = None,
-    on_missing_angle_neighbor: Optional[Callable[[str], None]] = None,
 ) -> List[dict]:
     all_h_entries: List[dict] = []
     if heavy_atom_count <= 1:
@@ -301,8 +275,6 @@ def _measure_loaded_pymol_geometry_entries(
                 name_source=name_source,
                 h_idx=h_idx,
             )
-            if warn_if_dihedral_missing is not None:
-                warn_if_dihedral_missing(h_entry)
             all_h_entries.append(h_entry)
         return all_h_entries
 
@@ -312,11 +284,7 @@ def _measure_loaded_pymol_geometry_entries(
             h_name=h_name,
             name_source=name_source,
             h_idx=h_idx,
-            on_missing_heavy_neighbor=on_missing_heavy_neighbor,
-            on_missing_angle_neighbor=on_missing_angle_neighbor,
         )
-        if warn_if_dihedral_missing is not None:
-            warn_if_dihedral_missing(h_entry)
         all_h_entries.append(h_entry)
     return all_h_entries
 
@@ -333,63 +301,6 @@ def _pymol_name_to_index_map(obj_name: str) -> Dict[str, int]:
         if prev is None or idx < prev:
             out[nm] = idx
     return out
-
-
-def _rdkit_idx_to_pymol_atom_name(
-    molH: Chem.Mol,
-    hidx_to_name: Dict[int, Tuple[str, str]],
-) -> Dict[int, str]:
-    """
-    Build RDKit-index -> expected PyMOL atom-name mapping used by CIF writer.
-    """
-    name_overrides = {h_idx: h_name for h_idx, (h_name, _) in hidx_to_name.items()}
-    out: Dict[int, str] = {}
-    for serial, atom in enumerate(molH.GetAtoms(), start=1):
-        idx = atom.GetIdx()
-        out[idx] = rdkit_atom_name_for_export(atom, serial, overrides=name_overrides)
-    return out
-
-
-def _register_rdkit_bonds_in_pymol_object(
-    molH: Chem.Mol,
-    obj_name: str,
-    hidx_to_name: Dict[int, Tuple[str, str]],
-    logger: Optional[logging.Logger] = None,
-) -> None:
-    """
-    Register RDKit graph bonds in a loaded PyMOL object by atom-name mapping.
-    """
-    rd_idx_to_name = _rdkit_idx_to_pymol_atom_name(molH, hidx_to_name)
-    name_to_pym_idx = _pymol_name_to_index_map(obj_name)
-
-    made = 0
-    skipped = 0
-    for b in molH.GetBonds():
-        n1 = rd_idx_to_name.get(b.GetBeginAtomIdx())
-        n2 = rd_idx_to_name.get(b.GetEndAtomIdx())
-        if not n1 or not n2:
-            skipped += 1
-            continue
-        i1 = name_to_pym_idx.get(n1)
-        i2 = name_to_pym_idx.get(n2)
-        if i1 is None or i2 is None:
-            skipped += 1
-            continue
-        try:
-            pymol_cmd.bond(
-                f"({obj_name}) and idx. {i1}",
-                f"({obj_name}) and idx. {i2}",
-            )
-            made += 1
-        except Exception:
-            # Duplicate/invalid bond commands are non-fatal.
-            continue
-
-    if logger is not None:
-        logger.debug(
-            "%s: registered RDKit bonds in PyMOL object (made=%d, skipped=%d)",
-            obj_name, made, skipped,
-        )
 
 
 def _build_pymol_object_from_ccd_atoms(
@@ -688,202 +599,6 @@ def extract_fixed_ccd_pymol_geometry_and_hbond(
             _try_unlink(tmp_path)
 
     return all_h_entries, donors_ccd, acceptors_ccd
-
-
-# STANDARD PATH: RDKIT CONFORMER → CIF → PYMOL
-
-def measure_geometry_from_cif_pymol(
-    molH: Chem.Mol,
-    compound_id: str,
-    state_id: str,
-    protonation_source: str,
-    conformer_method: str,
-    hidx_to_name: Dict[int, Tuple[str, str]],
-    logger: logging.Logger,
-    visual_debug: Optional["VisualDebugSession"] = None,
-    visual_state_id: Optional[str] = None,
-    smiles_canonical: Optional[str] = None,
-) -> List[dict]:
-    """
-    Write or retain an mmCIF handoff for the given state, load it into PyMOL, and
-    measure H geometry (bond length, bond angle, dihedral) for every H.
-    - angle: H - A - B  (first heavy neighbour of A)
-    - dihedral: H - A - B - C  (second heavy neighbour of A, or first
-      heavy neighbour of B that is not A as a fallback)
-    Returns a list of per-H geometry dicts.
-    """
-    if not _PYMOL_AVAILABLE:
-        return []
-
-    tmp_path: Optional[str] = None
-    obj_name = f"_ph_{compound_id}_{state_id}"
-
-    try:
-        # Write the PyMOL handoff mmCIF.
-        try:
-            debug_state_id = str(visual_state_id) if visual_state_id is not None else state_id
-            checkpoint_label = f"state_{debug_state_id}_PyMOL"
-            metadata = {
-                "state_id": state_id,
-                "protonation_source": protonation_source,
-                "conformer_method": conformer_method,
-            }
-            if debug_state_id != state_id:
-                metadata["final_json_state_id"] = debug_state_id
-            if smiles_canonical:
-                metadata["smiles_canonical"] = smiles_canonical
-            name_overrides = {
-                h_idx: h_name for h_idx, (h_name, _) in hidx_to_name.items()
-            }
-
-            def write_geometry_handoff(path: str) -> str:
-                return write_rdkit_mol_to_mmcif(
-                    mol=molH,
-                    compound_id=compound_id,
-                    out_path=path,
-                    checkpoint=checkpoint_label,
-                    metadata=metadata,
-                    name_overrides=name_overrides,
-                )
-
-            actual_cif = (
-                visual_debug.write_mmcif_handoff(
-                    checkpoint_label,
-                    write_geometry_handoff,
-                    extra=metadata,
-                    state_id=debug_state_id,
-                )
-                if visual_debug is not None
-                else None
-            )
-            if actual_cif is None:
-                with tempfile.NamedTemporaryFile(
-                    "w", suffix=".cif", delete=False,
-                    prefix=f"{compound_id}_{state_id}_",
-                ) as tf:
-                    tmp_path = tf.name
-                actual_cif = tmp_path
-                write_rdkit_mol_to_mmcif(
-                    mol=molH,
-                    compound_id=compound_id,
-                    out_path=actual_cif,
-                    checkpoint=checkpoint_label,
-                    metadata=metadata,
-                    name_overrides=name_overrides,
-                )
-        except Exception as exc:
-            logger.debug(
-                "%s %s: CIF write for PyMOL failed: %s", compound_id, state_id, exc
-            )
-            raise PyMOLGeometryError(
-                f"CIF write for PyMOL failed: {type(exc).__name__}"
-            ) from exc
-
-        # Load into PyMOL.
-        try:
-            pymol_cmd.load(actual_cif, obj_name, quiet=1)
-        except Exception as exc:
-            logger.debug(
-                "%s %s: PyMOL load failed: %s", compound_id, state_id, exc
-            )
-            raise PyMOLGeometryError(
-                f"PyMOL load failed: {type(exc).__name__}"
-            ) from exc
-
-        # Ensure PyMOL has full graph connectivity from RDKit.
-        _register_rdkit_bonds_in_pymol_object(
-            molH=molH,
-            obj_name=obj_name,
-            hidx_to_name=hidx_to_name,
-            logger=logger,
-        )
-
-        # Collect atoms from the loaded object
-        hydrogens = pymol_cmd.get_model(f"({obj_name}) and hydrogens").atom
-        heavy_atoms = pymol_cmd.get_model(f"({obj_name}) and ! hydrogens").atom
-
-        hname_to_meta: Dict[str, Tuple[int, str]] = {
-            normalize_ccd_atom_name(h_name): (h_idx, name_source)
-            for h_idx, (h_name, name_source) in hidx_to_name.items()
-        }
-
-        def warn_if_dihedral_missing(h_entry: dict) -> None:
-            if not h_entry.get("dihedral_defined", False):
-                logger.debug(
-                    "%s %s: no dihedral reference for H %s; null dihedral",
-                    compound_id, state_id, h_entry["h_name"],
-                )
-
-        if not hydrogens:
-            logger.info(
-                "%s %s: no hydrogen atoms found in loaded state", compound_id, state_id
-            )
-            return []
-
-        if len(heavy_atoms) <= 1:
-            logger.info(
-                "%s %s: <=1 heavy atom, emitting H entries without angle/dihedral geometry",
-                compound_id, state_id,
-            )
-
-        def on_missing_heavy_neighbor(h_name: str) -> None:
-            logger.debug(
-                "%s %s: no heavy neighbour for H %s; keeping entry with null geometry",
-                compound_id, state_id, h_name,
-            )
-
-        def on_missing_angle_neighbor(a_atom_name: str) -> None:
-            logger.debug(
-                "%s %s: no heavy neighbour for angle on %s; null angle/dihedral",
-                compound_id, state_id, a_atom_name,
-            )
-
-        h_specs = [
-            (
-                normalize_ccd_atom_name(h.name),
-                int(h.index),
-                hname_to_meta.get(normalize_ccd_atom_name(h.name), (None, "pymol"))[1],
-            )
-            for h in hydrogens
-        ]
-        return _measure_loaded_pymol_geometry_entries(
-            obj_name=obj_name,
-            h_specs=h_specs,
-            heavy_atom_count=len(heavy_atoms),
-            warn_if_dihedral_missing=warn_if_dihedral_missing,
-            on_missing_heavy_neighbor=on_missing_heavy_neighbor,
-            on_missing_angle_neighbor=on_missing_angle_neighbor,
-        )
-
-    except Exception as exc:
-        if isinstance(exc, PyMOLGeometryError):
-            raise
-        raise PyMOLGeometryError(str(exc)) from exc
-
-    finally:
-        try:
-            pymol_cmd.delete(obj_name)
-        except Exception:
-            pass
-        if tmp_path is not None:
-            _try_unlink(tmp_path)
-
-
-# PRIVATE HELPERS
-
-def _blank_h_entry(h_name: str, name_source: str) -> dict:
-    """Return an H geometry dict with all measurements set to null."""
-    return {
-        "h_name": h_name,
-        "name_source": name_source,
-        "bonded_atom": None,
-        "bond_length": None,
-        "angle_ref_atom": None,
-        "dihedral_ref_atom": None,
-        "bond_angle_deg": None,
-        "dihedral_deg": None,
-        "dihedral_defined": False,
-    }
 
 
 def _try_unlink(path: Optional[str]) -> None:

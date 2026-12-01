@@ -12,8 +12,7 @@ for a single compound:
     nearest-neighbor pH-gap propagation, or fixed CCD direct-geometry fallback
     if no valid pH-aware states are found.
     6. Build final per-state records by assigning CCD-style hydrogen names,
-    measuring hydrogen geometry (PyMOL when available, RDKit otherwise, with
-    CCD-specific recovery in some cases), and collecting charge annotations.
+    measuring hydrogen geometry with RDKit, and collecting charge annotations.
     7. Return the complete JSON-ready output record.
 """
 
@@ -32,13 +31,8 @@ from .atom_mapping import (
 )
 from .constants import DeviationCode, ProtonationSource
 from .geometry import (
-    angle_deg,
-    atom_priority,
-    bond_length_angstrom,
     build_ccd_heavy_to_hnames,
-    dihedral_deg,
     embed_single_conformer,
-    select_best_h_geometry_entry,
 )
 from .hbond import compute_hbond_donors_acceptors_ccd
 from .models import CCDCompound, ConformerPick
@@ -826,118 +820,3 @@ class CompoundProcessor:
             )
 
         return build_state_records(self, protonator.engine_name)
-
-    
-    # RDKIT GEOMETRY (PyMOL fallback)
-
-    def _build_rdkit_geometry_entries(
-        self,
-        molH: Chem.Mol,
-        hidx_to_name: Dict[int, Tuple[str, str]],
-    ) -> List[dict]:
-        """Build geometry entries using only RDKit (no PyMOL required)."""
-        conf = molH.GetConformer(0)
-        entries: List[dict] = []
-
-        for h_idx, (h_name, name_source) in hidx_to_name.items():
-            h_atom = molH.GetAtomWithIdx(h_idx)
-            neigh = [n for n in h_atom.GetNeighbors() if n.GetAtomicNum() != 1]
-            if not neigh:
-                continue
-            neigh.sort(key=atom_priority)
-
-            a_idx = neigh[0].GetIdx()
-            A = molH.GetAtomWithIdx(a_idx)
-            if not A.HasProp("ccd_name"):
-                raise RuntimeError("Missing ccd_name on bonded atom")
-            bonded_atom = normalize_ccd_atom_name(A.GetProp("ccd_name"))
-
-            base_entry = {
-                "h_name": h_name,
-                "name_source": name_source,
-                "bonded_atom": bonded_atom,
-                "bond_length": bond_length_angstrom(conf, h_idx, a_idx),
-                "angle_ref_atom": None,
-                "dihedral_ref_atom": None,
-                "bond_angle_deg": None,
-                "dihedral_deg": None,
-                "dihedral_defined": False,
-            }
-
-            b_atoms = [
-                n for n in A.GetNeighbors() if n.GetAtomicNum() != 1
-            ]
-            b_atoms.sort(key=atom_priority)
-            if not b_atoms:
-                entries.append(base_entry)
-                continue
-
-            b_candidates: List[Tuple[str, int]] = []
-            for b_atom in b_atoms:
-                if not b_atom.HasProp("ccd_name"):
-                    raise RuntimeError("Missing ccd_name on angle ref")
-                b_candidates.append(
-                    (
-                        normalize_ccd_atom_name(b_atom.GetProp("ccd_name")),
-                        b_atom.GetIdx(),
-                    )
-                )
-
-            def c_candidate_groups_for_b(
-                _b_name: str,
-                b_idx: int,
-            ) -> Tuple[List[Tuple[str, Chem.Atom]], List[Tuple[str, Chem.Atom]]]:
-                b_atom = molH.GetAtomWithIdx(b_idx)
-                primary_c_atoms = [
-                    n for n in b_atoms if n.GetIdx() != b_idx
-                ]
-                primary_c_atoms.sort(key=atom_priority)
-                fallback_c_atoms = [
-                    n for n in b_atom.GetNeighbors()
-                    if n.GetAtomicNum() != 1 and n.GetIdx() != a_idx
-                ]
-                primary_c_candidates = []
-                for c_atom in primary_c_atoms:
-                    if not c_atom.HasProp("ccd_name"):
-                        raise RuntimeError("Missing ccd_name on dihedral ref")
-                    primary_c_candidates.append(
-                        (
-                            normalize_ccd_atom_name(c_atom.GetProp("ccd_name")),
-                            c_atom,
-                        )
-                    )
-                fallback_c_candidates = []
-                for c_atom in fallback_c_atoms:
-                    if not c_atom.HasProp("ccd_name"):
-                        raise RuntimeError("Missing ccd_name on dihedral ref")
-                    fallback_c_candidates.append(
-                        (
-                            normalize_ccd_atom_name(c_atom.GetProp("ccd_name")),
-                            c_atom,
-                        )
-                    )
-                return primary_c_candidates, fallback_c_candidates
-
-            def measure_angle_for_b(b_idx: int) -> Optional[float]:
-                try:
-                    return angle_deg(conf, h_idx, a_idx, b_idx)
-                except Exception:
-                    return None
-
-            def measure_dihedral_for_bc(b_idx: int, c_atom: Chem.Atom) -> Optional[float]:
-                try:
-                    return dihedral_deg(conf, h_idx, a_idx, b_idx, c_atom.GetIdx())
-                except Exception:
-                    return None
-
-            entries.append(
-                select_best_h_geometry_entry(
-                    base_entry=base_entry,
-                    b_candidates=b_candidates,
-                    c_candidate_groups_for_b=c_candidate_groups_for_b,
-                    measure_angle=measure_angle_for_b,
-                    measure_dihedral=measure_dihedral_for_bc,
-                )
-            )
-
-        return entries

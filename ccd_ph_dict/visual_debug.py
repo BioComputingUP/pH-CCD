@@ -174,7 +174,7 @@ def write_rdkit_mol_to_mmcif(
     metadata: Optional[Mapping[str, object]] = None,
     name_overrides: Optional[Dict[int, str]] = None,
 ) -> str:
-    """Write an RDKit conformer to mmCIF with atom names suitable for PyMOL."""
+    """Write an RDKit conformer to mmCIF with normalized atom names."""
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     conf = mol.GetConformer(0)
     metadata = metadata or {}

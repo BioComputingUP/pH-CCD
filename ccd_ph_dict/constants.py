@@ -16,8 +16,6 @@ class DeviationCode:
     OPENBABEL_HBOND_RDKIT_FALLBACK = "openbabel_hbond_rdkit_fallback"
     PH_GAP_STATE_PROPAGATION = "ph_gap_state_propagation"
     PARTIAL_H_GEOMETRY = "partial_h_geometry"
-    PYMOL_CMDEXCEPTION_RDKIT_GEOMETRY = "pymol_cmdexception_rdkit_geometry"
-    PYMOL_UNAVAILABLE_RDKIT_GEOMETRY = "pymol_unavailable_rdkit_geometry"
     RDKIT_ETKDG_GEOMETRY_FALLBACK = "rdkit_etkdg_geometry_fallback"
     RDKIT_ETKDG_TEMPLATE_FAILED = "rdkit_etkdg_template_failed"
     SANITIZE_FAILED_FIXED_CCD_FALLBACK = "sanitize_failed_fixed_ccd_fallback"

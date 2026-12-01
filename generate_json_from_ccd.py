@@ -38,8 +38,6 @@ _FALLBACK_LABELS = {
     DeviationCode.CCD_FALLBACK_NO_PROTONATION_STATES: "Direct CCD->PyMOL fallback after no usable protonation states with geometry",
     DeviationCode.NUCLEOBASE_OVERLAY_FALLBACK_TO_MOLSCRUB: "Nucleobase overlay fallback to molscrub",
     DeviationCode.OPENBABEL_HBOND_RDKIT_FALLBACK: "OpenBabel H-bond fallback to RDKit",
-    DeviationCode.PYMOL_CMDEXCEPTION_RDKIT_GEOMETRY: "PyMOL CmdException fallback to RDKit geometry",
-    DeviationCode.PYMOL_UNAVAILABLE_RDKIT_GEOMETRY: "PyMOL unavailable fallback to RDKit geometry",
     DeviationCode.RDKIT_ETKDG_GEOMETRY_FALLBACK: "Reusable RDKit ETKDG geometry template",
     DeviationCode.SANITIZE_FAILED_FIXED_CCD_FALLBACK: "Sanitize failure fallback to fixed CCD",
 }

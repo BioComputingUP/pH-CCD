@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import re
+from math import isfinite
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from rdkit import Chem, rdBase
-from rdkit.Chem import AllChem, rdDistGeom, rdMolTransforms
+from rdkit.Chem import rdDistGeom, rdMolTransforms
 
 from .models import ConformerPick
 from .utils import normalize_ccd_atom_name
@@ -17,42 +17,26 @@ from .utils import normalize_ccd_atom_name
 
 # CONFORMER EMBEDDING
 
-@contextmanager
-def _suppress_rdkit_logs():
-    """
-    Temporarily silence RDKit's C++ log channels in this process.
-    """
-    channels = ("rdApp.debug", "rdApp.info", "rdApp.warning", "rdApp.error")
-    try:
-        for ch in channels:
-            rdBase.DisableLog(ch)
-        yield
-    finally:
-        for ch in channels:
-            rdBase.EnableLog(ch)
-
-
 def embed_single_conformer(mol: Chem.Mol, seed: int) -> Optional[ConformerPick]:
     """
     Generate one deterministic 3D conformer using ETKDGv3.
     Returns a ConformerPick on success, None when embedding fails.
     """
-    with _suppress_rdkit_logs():
+    with rdBase.BlockLogs():
         try:
-            molH = Chem.AddHs(Chem.Mol(mol), addCoords=False)
+            molH = Chem.AddHs(mol, addCoords=False)
         except Exception:
             return None
 
         params = rdDistGeom.ETKDGv3()
         params.randomSeed = int(seed)
-        params.useRandomCoords = False
 
         try:
             cid = rdDistGeom.EmbedMolecule(molH, params)
         except Exception:
             return None
 
-    if cid is None or int(cid) < 0:
+    if cid < 0:
         return None
 
     return ConformerPick(molH=molH, method="ETKDGv3_single", seed=int(seed))
@@ -71,7 +55,7 @@ def next_unique_ccd_atom_name(base: str, used: Set[str], forbidden: Set[str]) ->
     def is_available(name: str) -> bool:
         return name not in used and name not in forbidden
 
-    if base not in used and base not in forbidden:
+    if is_available(base):
         return base
 
     base_ends_with_digit = bool(base) and base[-1].isdigit()
@@ -100,10 +84,10 @@ def build_ccd_heavy_to_hnames(mol_ccd: Chem.Mol) -> Dict[str, List[str]]:
         if a.GetAtomicNum() != 1 or not a.HasProp("ccd_name"):
             continue
         hname = normalize_ccd_atom_name(a.GetProp("ccd_name"))
-        neigh = [n for n in a.GetNeighbors() if n.GetAtomicNum() != 1]
-        if not neigh or not neigh[0].HasProp("ccd_name"):
+        neighbors = _heavy_neighbors(a)
+        if not neighbors or not neighbors[0].HasProp("ccd_name"):
             continue
-        hv_name = normalize_ccd_atom_name(neigh[0].GetProp("ccd_name"))
+        hv_name = normalize_ccd_atom_name(neighbors[0].GetProp("ccd_name"))
         heavy_to_h.setdefault(hv_name, []).append(hname)
     for k in heavy_to_h:
         heavy_to_h[k].sort()
@@ -124,29 +108,30 @@ def assign_h_names_ccd_style(
     """
     # Group H indices by their heavy-atom parent.
     heavy_to_hidxs: Dict[int, List[int]] = {}
+    hydrogens_without_heavy_parent: List[int] = []
     for a in molH.GetAtoms():
         if a.GetAtomicNum() != 1:
             continue
-        neigh = [n for n in a.GetNeighbors() if n.GetAtomicNum() != 1]
-        if neigh:
-            heavy_to_hidxs.setdefault(neigh[0].GetIdx(), []).append(a.GetIdx())
-    for hv in heavy_to_hidxs:
-        heavy_to_hidxs[hv].sort()
+        neighbors = _heavy_neighbors(a)
+        if neighbors:
+            heavy_to_hidxs.setdefault(neighbors[0].GetIdx(), []).append(a.GetIdx())
+        else:
+            hydrogens_without_heavy_parent.append(a.GetIdx())
 
     used: Set[str] = set()
     hidx_to_name: Dict[int, Tuple[str, str]] = {}
 
-    for hv in sorted(heavy_to_hidxs.keys()):
+    for hv in sorted(heavy_to_hidxs):
         heavy_atom = molH.GetAtomWithIdx(hv)
         if not heavy_atom.HasProp("ccd_name"):
             raise RuntimeError("Missing ccd_name on heavy atom during H naming")
         heavy_ccd = normalize_ccd_atom_name(heavy_atom.GetProp("ccd_name"))
 
-        pool = [
-            normalize_ccd_atom_name(x)
-            for x in ccd_heavy_to_hnames.get(heavy_ccd, [])
-            if x and normalize_ccd_atom_name(x) not in used
-        ]
+        normalized_names = (
+            normalize_ccd_atom_name(name)
+            for name in ccd_heavy_to_hnames.get(heavy_ccd, [])
+        )
+        pool = [name for name in dict.fromkeys(normalized_names) if name and name not in used]
         base = ccd_like_h_base(heavy_ccd)
 
         for i, hidx in enumerate(heavy_to_hidxs[hv]):
@@ -157,6 +142,11 @@ def assign_h_names_ccd_style(
                 source = "synthetic"
             used.add(name)
             hidx_to_name[hidx] = (name, source)
+
+    for h_idx in hydrogens_without_heavy_parent:
+        name = next_unique_ccd_atom_name(f"HX{h_idx + 1}", used, forbidden_ids)
+        used.add(name)
+        hidx_to_name[h_idx] = (name, "synthetic")
 
     return hidx_to_name
 
@@ -170,35 +160,97 @@ def atom_priority(atom: Chem.Atom) -> Tuple[int, str]:
     return (-z, name)
 
 
-# GEOMETRY MEASUREMENT HELPERS
-
-def angle_deg(conf: Chem.Conformer, i: int, j: int, k: int) -> float:
-    """Return the bond angle i–j–k in degrees."""
-    return float(rdMolTransforms.GetAngleDeg(conf, i, j, k))
-
-
-def bond_length_angstrom(conf: Chem.Conformer, i: int, j: int) -> float:
-    """Return the i–j bond length in Ångström."""
-    return float(rdMolTransforms.GetBondLength(conf, i, j))
-
-
-def dihedral_deg(conf: Chem.Conformer, i: int, j: int, k: int, l: int) -> float:
-    """Return the i–j–k–l dihedral angle in degrees."""
-    return float(rdMolTransforms.GetDihedralDeg(conf, i, j, k, l))
-
-
-def geometry_entry_score(entry: dict) -> Tuple[int, int, int, int, int]:
-    """Rank partial H-geometry entries by completeness."""
-    return (
-        1 if entry.get("dihedral_defined", False) else 0,
-        1 if entry.get("dihedral_deg") is not None else 0,
-        1 if entry.get("bond_angle_deg") is not None else 0,
-        1 if entry.get("bond_length") is not None else 0,
-        1 if entry.get("angle_ref_atom") is not None else 0,
+def _heavy_neighbors(atom: Chem.Atom) -> List[Chem.Atom]:
+    return sorted(
+        (neighbor for neighbor in atom.GetNeighbors() if neighbor.GetAtomicNum() != 1),
+        key=atom_priority,
     )
 
 
-_COMPLETE_GEOMETRY_SCORE = (1, 1, 1, 1, 1)
+def _named_atom_index(atom: Chem.Atom) -> Tuple[str, int]:
+    if not atom.HasProp("ccd_name"):
+        raise RuntimeError("Missing ccd_name on geometry reference atom")
+    return normalize_ccd_atom_name(atom.GetProp("ccd_name")), atom.GetIdx()
+
+
+def _measure_finite(
+    transform: Callable[..., float], conf: Chem.Conformer, *indices: int
+) -> Optional[float]:
+    try:
+        value = transform(conf, *indices)
+    except ValueError:
+        return None
+    return value if isfinite(value) else None
+
+
+def _dihedral_deg(conf: Chem.Conformer, h: int, a: int, b: int, c: int) -> Optional[float]:
+    # Compare squared sines to reject nearly collinear planes at any bond length.
+    h_pos, a_pos, b_pos, c_pos = (conf.GetAtomPosition(idx) for idx in (h, a, b, c))
+    axis = b_pos - a_pos
+    axis_length_sq = axis.LengthSq()
+    for arm in (h_pos - a_pos, c_pos - b_pos):
+        if axis.CrossProduct(arm).LengthSq() <= 1e-12 * axis_length_sq * arm.LengthSq():
+            return None
+    return _measure_finite(rdMolTransforms.GetDihedralDeg, conf, h, a, b, c)
+
+
+def blank_h_geometry_entry(h_name: str, name_source: str) -> dict:
+    return {
+        "h_name": h_name,
+        "name_source": name_source,
+        "bonded_atom": None,
+        "bond_length": None,
+        "angle_ref_atom": None,
+        "dihedral_ref_atom": None,
+        "bond_angle_deg": None,
+        "dihedral_deg": None,
+    }
+
+
+def build_rdkit_geometry_entries(
+    mol: Chem.Mol, hidx_to_name: Dict[int, Tuple[str, str]]
+) -> List[dict]:
+    """Measure named explicit hydrogens in the selected conformer."""
+    conf = mol.GetConformer()
+    entries = []
+    for h_idx, (h_name, name_source) in hidx_to_name.items():
+        entry = blank_h_geometry_entry(h_name, name_source)
+        parents = _heavy_neighbors(mol.GetAtomWithIdx(h_idx))
+        if not parents:
+            entries.append(entry)
+            continue
+
+        parent = parents[0]
+        a_name, a_idx = _named_atom_index(parent)
+        entry["bonded_atom"] = a_name
+        length = _measure_finite(rdMolTransforms.GetBondLength, conf, h_idx, a_idx)
+        if length is None or length == 0:
+            entries.append(entry)
+            continue
+        entry["bond_length"] = length
+        b_candidates = [_named_atom_index(atom) for atom in _heavy_neighbors(parent)]
+
+        def c_candidate_groups(_b_name: str, b_idx: int):
+            return (
+                [candidate for candidate in b_candidates if candidate[1] != b_idx],
+                [
+                    _named_atom_index(atom)
+                    for atom in _heavy_neighbors(mol.GetAtomWithIdx(b_idx))
+                    if atom.GetIdx() != a_idx
+                ],
+            )
+
+        entry = select_best_h_geometry_entry(
+            base_entry=entry,
+            b_candidates=b_candidates,
+            c_candidate_groups_for_b=c_candidate_groups,
+            measure_angle=lambda b: _measure_finite(
+                rdMolTransforms.GetAngleDeg, conf, h_idx, a_idx, b
+            ),
+            measure_dihedral=lambda b, c: _dihedral_deg(conf, h_idx, a_idx, b, c),
+        )
+        entries.append(entry)
+    return entries
 
 
 def select_best_h_geometry_entry(
@@ -211,87 +263,47 @@ def select_best_h_geometry_entry(
     measure_dihedral: Callable[[Any, Any], Optional[float]],
 ) -> dict:
     """
-    Select the best H geometry entry from prioritized B/C candidates.
+    Return the first measurable dihedral for a B with a measured bond angle.
 
-    The traversal order matches the PyMOL path:
-    1. Traverse B candidates in deterministic order.
-    2. Try primary C candidates for every B first.
-    3. Use the first valid primary C for each B.
-    4. Only if no primary C yields a complete geometry, retry with fallback C
-       candidates for every B.
-    5. Return the first complete geometry; otherwise keep the highest-scoring
-       partial geometry, preserving traversal priority for ties.
+    Try primary C candidates across all eligible B candidates before trying
+    fallback C candidates. If no dihedral is measured, retain the first measured
+    bond angle or a copy of the base entry if no angle is available.
     """
     best_entry = dict(base_entry)
-    best_score = geometry_entry_score(best_entry)
     prepared_b_candidates = []
 
     for b_name, b_token in b_candidates:
-        candidate = dict(base_entry)
-        candidate["angle_ref_atom"] = b_name
-        candidate["bond_angle_deg"] = measure_angle(b_token)
-        primary_c_candidates, fallback_c_candidates = c_candidate_groups_for_b(
-            b_name, b_token
-        )
-        prepared_b_candidates.append(
-            (
-                candidate,
-                b_name,
-                b_token,
-                primary_c_candidates,
-                fallback_c_candidates,
-            )
-        )
+        angle = measure_angle(b_token)
+        if angle is None:
+            continue
 
-        candidate_score = geometry_entry_score(candidate)
-        if candidate_score > best_score:
+        candidate = {
+            **base_entry,
+            "angle_ref_atom": b_name,
+            "bond_angle_deg": angle,
+        }
+        c_groups = c_candidate_groups_for_b(b_name, b_token)
+        if not prepared_b_candidates:
             best_entry = candidate
-            best_score = candidate_score
+        prepared_b_candidates.append((candidate, b_token, c_groups))
 
-    def consider_dihedral_candidate(candidate: dict, c_name: str, dih: float) -> bool:
-        nonlocal best_entry, best_score
-        dihedral_candidate = dict(candidate)
-        dihedral_candidate["dihedral_ref_atom"] = c_name
-        dihedral_candidate["dihedral_deg"] = dih
-        dihedral_candidate["dihedral_defined"] = True
-        candidate_score = geometry_entry_score(dihedral_candidate)
-
-        if candidate_score == _COMPLETE_GEOMETRY_SCORE:
-            best_entry = dihedral_candidate
-            best_score = candidate_score
-            return True
-        if candidate_score > best_score:
-            best_entry = dihedral_candidate
-            best_score = candidate_score
-        return False
-
-    def try_c_phase(c_group_index: int) -> bool:
-        for (
-            candidate,
-            _b_name,
-            b_token,
-            primary_c_candidates,
-            fallback_c_candidates,
-        ) in prepared_b_candidates:
-            c_candidates = (
-                primary_c_candidates if c_group_index == 0 else fallback_c_candidates
-            )
+    # Each candidate's C groups are ordered primary, then fallback.
+    for group_index in (0, 1):
+        for candidate, b_token, c_groups in prepared_b_candidates:
             seen_c_names: Set[str] = set()
-            for c_name, c_token in c_candidates:
+            for c_name, c_token in c_groups[group_index]:
                 if c_name in seen_c_names:
                     continue
                 seen_c_names.add(c_name)
 
-                dih = measure_dihedral(b_token, c_token)
-                if dih is None:
+                dihedral = measure_dihedral(b_token, c_token)
+                if dihedral is None:
                     continue
-                if consider_dihedral_candidate(candidate, c_name, dih):
-                    return True
-                break
-        return False
 
-    primary_found_complete = try_c_phase(c_group_index=0)
-    if not primary_found_complete:
-        try_c_phase(c_group_index=1)
+                return {
+                    **candidate,
+                    "dihedral_ref_atom": c_name,
+                    "dihedral_deg": dihedral,
+                }
 
     return best_entry
