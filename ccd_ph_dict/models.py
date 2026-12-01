@@ -17,7 +17,7 @@ class CCDAtom:
 
     atom_id: str
     element: str
-    charge: int
+    charge: Optional[int]
     model_xyz: Optional[Tuple[float, float, float]] = None # fallback if ideal coordinates are unavailable
     ideal_xyz: Optional[Tuple[float, float, float]] = None # preferred when available
 

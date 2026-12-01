@@ -125,16 +125,15 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
 
         atoms: Dict[str, CCDAtom] = {}
         for i, (atom_id, elem) in enumerate(zip(atom_ids, elements)):
-            ch = 0
-            if i < len(charges):
-                try:
-                    ch = int(float(charges[i]))
-                except Exception:
-                    pass
+            raw_charge = strip_wrapping_quotes(charges[i]) if i < len(charges) else ""
+            try:
+                charge = int(raw_charge)
+            except ValueError:
+                charge = None
             atoms[atom_id] = CCDAtom(
                 atom_id=atom_id,
                 element=elem.upper(),
-                charge=ch,
+                charge=charge,
                 model_xyz=_row_xyz(model_xs, model_ys, model_zs, i),
                 ideal_xyz=_row_xyz(ideal_xs, ideal_ys, ideal_zs, i),
             )

@@ -165,7 +165,7 @@ def augment_special_acceptors_from_comp(
         if elem == "H" or not elem:
             continue
         has_any_bond = bond_counts.get(normalize_ccd_atom_name(atom_id), 0) > 0
-        charge = int(atom.charge)
+        charge = atom.charge or 0
         if _should_force_special_acceptor_symbol(elem, charge, has_any_bond):
             acceptors.add(normalize_ccd_atom_name(atom_id))
 
@@ -382,48 +382,33 @@ def compute_hbond_donors_acceptors_ccd(
     return donors_rdkit, sorted(acceptors)
 
 
-def compute_formal_charge_atoms_ccd(mol: Chem.Mol) -> Tuple[List[str], List[str]]:
-    """
-    Return the names of cationic (charge > 0) and anionic (charge < 0)
-    heavy atoms in mol, in sorted CCD-name order.
-    """
-    cationic: Set[str] = set()
-    anionic: Set[str] = set()
+def compute_atom_formal_charges(mol: Chem.Mol, comp: CCDCompound) -> dict[str, int]:
+    """Read the selected molecule's heavy-atom formal charges by CCD name."""
+    charges: dict[str, int] = {}
     for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 1 or not atom.HasProp("ccd_name"):
+        if atom.GetAtomicNum() <= 1:
             continue
+        if not atom.HasProp("ccd_name"):
+            raise ValueError(f"{comp.ccd_id}: missing CCD name for heavy atom at index {atom.GetIdx()}")
         name = normalize_ccd_atom_name(atom.GetProp("ccd_name"))
-        charge = int(atom.GetFormalCharge())
-        if charge > 0:
-            cationic.add(name)
-        elif charge < 0:
-            anionic.add(name)
-    return sorted(cationic), sorted(anionic)
+        if not name or name not in comp.atoms:
+            raise ValueError(f"{comp.ccd_id}: invalid CCD heavy-atom name {name!r}")
+        if name in charges:
+            raise ValueError(f"{comp.ccd_id}: duplicate CCD heavy-atom name {name!r}")
+        charges[name] = atom.GetFormalCharge()
+    return dict(sorted(charges.items()))
 
 
 def compute_charge_summary_from_ccd(
     comp: CCDCompound,
-) -> Tuple[int, List[str], List[str]]:
-    """
-    Read total formal charge and per-atom charged-site names directly from
-    CCD atom-charge fields (without building a molecule).
-    Returns (total_formal_charge, sorted_cationic_names, sorted_anionic_names).
-    """
-    from .utils import is_hydrogen_symbol  # local import to avoid circularity
-
-    formal_charge = 0
-    cationic: Set[str] = set()
-    anionic: Set[str] = set()
+) -> Tuple[int, dict[str, Optional[int]]]:
+    """Read the molecular total and heavy-atom charges for a fixed CCD state."""
+    total_charge = 0
+    charges: dict[str, Optional[int]] = {}
 
     for atom_id, atom in comp.atoms.items():
-        ch = int(atom.charge)
-        formal_charge += ch
-        if is_hydrogen_symbol(atom.element):
-            continue
-        name = normalize_ccd_atom_name(atom_id)
-        if ch > 0:
-            cationic.add(name)
-        elif ch < 0:
-            anionic.add(name)
+        total_charge += atom.charge or 0
+        if normalize_element_symbol(atom.element) not in {"", "H", "*"}:
+            charges[atom_id] = atom.charge
 
-    return int(formal_charge), sorted(cationic), sorted(anionic)
+    return total_charge, dict(sorted(charges.items()))

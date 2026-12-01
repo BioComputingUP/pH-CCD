@@ -49,25 +49,34 @@ def encode_h_geom(h_list: List[dict]) -> bytes:
                                                                                         # Then compresses those bytes with zlib to produce the final BLOB
 
 
-def encode_atom_roles(donors: Set[str], acceptors: Set[str],
-                      cations: Set[str], anions: Set[str]) -> bytes:
-    """
-    Takes donors+acceptors+cations+anions string sets, and converts that into a zlib-compressed JSON blob.
-    The blob contains a JSON object {atom_name: bitmask} where each bitmask encodes the atom's roles:
-        bit 0 (1) = H-bond donor
-        bit 1 (2) = H-bond acceptor
-        bit 2 (4) = cationic
-        bit 3 (8) = anionic
-    """
-    all_atoms = donors | acceptors | cations | anions # Set of all atoms that appear in at least one of the individual sets
-    roles: Dict[str, int] = {} # Roles dictionary, to fill with {atom_name: bitmask}
-    for atom in sorted(all_atoms): 
-        roles[atom] = ( # Bitwise OR
-            (1 if atom in donors    else 0) 
+def encode_atom_roles(
+    donors: Set[str],
+    acceptors: Set[str],
+    atom_formal_charges: Dict[str, Optional[int]],
+) -> bytes:
+    """Encode {atom_name: [role_mask, formal_charge]} as compressed JSON."""
+    if not isinstance(atom_formal_charges, dict):
+        raise ValueError("atom_formal_charges must be a JSON object")
+    for atom, charge in atom_formal_charges.items():
+        if not isinstance(atom, str) or not atom.strip():
+            raise ValueError("atom_formal_charges keys must be nonempty atom names")
+        if charge is not None and type(charge) is not int:
+            raise ValueError(f"formal charge for atom {atom!r} must be an integer or null")
+
+    missing = (donors | acceptors) - atom_formal_charges.keys()
+    if missing:
+        raise ValueError(f"role atoms missing from atom_formal_charges: {sorted(missing)}")
+
+    roles: Dict[str, Tuple[int, Optional[int]]] = {}
+    for atom, charge in sorted(atom_formal_charges.items()):
+        mask = (
+            (1 if atom in donors else 0)
             | (2 if atom in acceptors else 0)
-            | (4 if atom in cations  else 0)
-            | (8 if atom in anions   else 0)
+            | (4 if charge is not None and charge > 0 else 0)
+            | (8 if charge is not None and charge < 0 else 0)
         )
+        if mask:
+            roles[atom] = (mask, charge)
     return zlib.compress(json.dumps(roles, separators=(",", ":")).encode(), _ZLIB_LEVEL)
 
 
@@ -267,12 +276,16 @@ def process_json_file(json_path: Path, conn: sqlite3.Connection) -> None:
         h_list = s.get("all_h", [])
         total_h += len(h_list)  # Add the number of H records in this state to the total
         h_blob = encode_h_geom(h_list)
-        r_blob = encode_atom_roles(
-            set(s.get("hbond_donors", [])),
-            set(s.get("hbond_acceptors", [])),
-            set(s.get("cationic_atoms", [])),
-            set(s.get("anionic_atoms", [])),
-        )
+        if "atom_formal_charges" not in s:
+            raise ValueError(f"{compound_id} state {state_num} is missing atom_formal_charges")
+        try:
+            r_blob = encode_atom_roles(
+                set(s.get("hbond_donors", [])),
+                set(s.get("hbond_acceptors", [])),
+                s["atom_formal_charges"],
+            )
+        except ValueError as exc:
+            raise ValueError(f"{compound_id} state {state_num}: {exc}") from exc
         rows.append((compound_id, ph_min, ph_max, state_num, smiles, h_blob, r_blob)) # One full db row
 
     cursor.executemany(

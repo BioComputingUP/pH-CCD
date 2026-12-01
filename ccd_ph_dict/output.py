@@ -5,6 +5,7 @@ Assembles the final JSON dictionaries that are written per compound.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -12,11 +13,11 @@ from rdkit import Chem
 
 from .constants import ProtonationSource
 from .geometry import assign_h_names_ccd_style, build_rdkit_geometry_entries
-from .hbond import compute_charge_summary_from_ccd, compute_formal_charge_atoms_ccd
+from .hbond import compute_atom_formal_charges, compute_charge_summary_from_ccd
 from .models import CCDCompound
 from .pymol_geometry import extract_fixed_ccd_pymol_geometry_and_hbond
 from .routing import ProcessingRecoveryKind
-from .utils import normalize_ccd_atom_name, state_id_from_text
+from .utils import state_id_from_text
 
 if TYPE_CHECKING:
     from .processor import CompoundProcessor
@@ -174,7 +175,7 @@ def make_fixed_ccd_output_record(
         "%s: no protonation-state search; using fixed CCD direct state",
         comp.ccd_id,
     )
-    formal_charge, cationic_atoms, anionic_atoms = compute_charge_summary_from_ccd(comp)
+    formal_charge, atom_formal_charges = compute_charge_summary_from_ccd(comp)
 
     all_h_entries, donors_ccd, acceptors_ccd = (
         extract_fixed_ccd_pymol_geometry_and_hbond(
@@ -209,8 +210,7 @@ def make_fixed_ccd_output_record(
         "formal_charge": int(formal_charge),
         "hbond_donors": donors_ccd,
         "hbond_acceptors": acceptors_ccd,
-        "cationic_atoms": cationic_atoms,
-        "anionic_atoms": anionic_atoms,
+        "atom_formal_charges": atom_formal_charges,
         "ph_aware": False,
         "protonation_source": protonation_source,
         "selected_conformer_info": {
@@ -291,9 +291,9 @@ def _build_one_state_record(
         raise RuntimeError(f"Missing _protonation_source for state {state_id}")
     protonation_source = state_mol.GetProp("_protonation_source")
 
-    donors_ccd = _csv_atom_prop(state_mol, "_hbond_donor_names")
-    acceptors_ccd = _csv_atom_prop(state_mol, "_hbond_acceptor_names")
-    cationic_atoms, anionic_atoms = compute_formal_charge_atoms_ccd(state_mol)
+    donors_ccd = json.loads(state_mol.GetProp("_hbond_donor_names"))
+    acceptors_ccd = json.loads(state_mol.GetProp("_hbond_acceptor_names"))
+    atom_formal_charges = compute_atom_formal_charges(state_mol, processor.comp)
 
     if pick is None:
         raise RuntimeError(
@@ -333,8 +333,7 @@ def _build_one_state_record(
         "formal_charge": export_formal_charge,
         "hbond_donors": donors_ccd,
         "hbond_acceptors": acceptors_ccd,
-        "cationic_atoms": cationic_atoms,
-        "anionic_atoms": anionic_atoms,
+        "atom_formal_charges": atom_formal_charges,
         "ph_aware": ph_aware,
         "protonation_source": protonation_source,
         "selected_conformer_info": conformer_info,
@@ -351,23 +350,10 @@ def _build_one_state_record(
             "ph_aware": ph_aware,
             "hbond_donors": donors_ccd,
             "hbond_acceptors": acceptors_ccd,
-            "cationic_atoms": cationic_atoms,
-            "anionic_atoms": anionic_atoms,
+            "atom_formal_charges": atom_formal_charges,
             "num_h_geometry_entries": len(all_h_entries),
             "conformer_info": conformer_info,
         },
         state_id=final_state_id,
     )
     return record
-
-
-def _csv_atom_prop(state_mol: Chem.Mol, prop_name: str) -> List[str]:
-    prop_value = state_mol.GetProp(prop_name) if state_mol.HasProp(prop_name) else ""
-    if not prop_value:
-        return []
-    values = {
-        normalize_ccd_atom_name(value.strip())
-        for value in prop_value.split(",")
-        if value.strip()
-    }
-    return sorted(values)

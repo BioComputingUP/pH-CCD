@@ -4,7 +4,7 @@ This repository builds a pH-aware hydrogen dictionary from the Protein Data Bank
 
 ## How the two scripts work
 
-1. `generate_json_from_ccd.py` reads a CCD file in CIF format and writes one JSON file per compound. For each compound, it selects the appropriate processing route, assigns a state at each sampled pH, and records the hydrogen geometry, charged atoms, and hydrogen-bond donors and acceptors. By default, it samples pH 0.0 to 14.0 in steps of 0.5. Some compounds have one fixed state across the full range.
+1. `generate_json_from_ccd.py` reads a CCD file in CIF format and writes one JSON file per compound. For each compound, it selects the appropriate processing route, assigns a state at each sampled pH, and records the hydrogen geometry, heavy-atom formal charges, and hydrogen-bond donors and acceptors. Each state's `atom_formal_charges` maps CCD atom names to signed integers or `null` for unknown charges. By default, it samples pH 0.0 to 14.0 in steps of 0.5. Some compounds have one fixed state across the full range.
 2. `json_to_sql.py` collects those JSON files into one SQLite database. Consecutive pH values with the same state are stored as a single pH range, and hydrogen geometry and atom roles are compressed to keep the database small.
 
 The second script should be run only after checking the report from the first. JSON files without usable states are not added to the database.
@@ -71,6 +71,9 @@ if row:
     state_num, smiles, h_blob, roles_blob = row
     hydrogens = json.loads(zlib.decompress(h_blob))
     atom_roles = json.loads(zlib.decompress(roles_blob))
+    if "O2A" in atom_roles:
+        role_mask, formal_charge = atom_roles["O2A"]
+        print("O2A", formal_charge, "acceptor" if role_mask & 2 else "")
 ```
 
-Each hydrogen entry is `[name, bonded_atom, bond_length, bond_angle, angle_reference, dihedral, dihedral_reference]`; some geometry values may be `null`. Atom roles are stored as `{atom_name: bitmask}`, where bits `1`, `2`, `4`, and `8` mean donor, acceptor, cationic, and anionic, respectively. Use the atom names and geometry to place hydrogens, and test role bits with a bitwise AND. No returned row means that the compound or pH is not present.
+Each hydrogen entry is `[name, bonded_atom, bond_length, bond_angle, angle_reference, dihedral, dihedral_reference]`. Some geometry values may be `null`. Atom roles are stored as `{atom_name: [role_mask, formal_charge]}`, where bits `1`, `2`, `4`, and `8` mean donor, acceptor, cationic, and anionic, respectively. The charge is a signed integer or `null` if unknown. Only atoms with at least one role bit are included. No returned row means that the compound or pH is not present.

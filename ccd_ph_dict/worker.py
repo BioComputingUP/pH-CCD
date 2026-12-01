@@ -83,7 +83,7 @@ def build_rdkit_mol_from_ccd(comp: CCDCompound) -> Tuple[Optional[Chem.Mol], Opt
                 atom = Chem.Atom(int(atomic_number))
         except Exception:
             return None, f"unknown_element_symbol:{at.element}"
-        atom.SetFormalCharge(int(at.charge))
+        atom.SetFormalCharge(at.charge or 0)
         atom.SetProp("ccd_name", normalize_ccd_atom_name(atom_id))
         ccd_to_idx[atom_id] = rw.AddAtom(atom)
 

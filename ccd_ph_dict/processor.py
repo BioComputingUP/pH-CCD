@@ -18,8 +18,9 @@ for a single compound:
 
 from __future__ import annotations
 
-import logging
 import dataclasses
+import json
+import logging
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rdkit import Chem
@@ -708,8 +709,8 @@ class CompoundProcessor:
                 state.mol, self.logger, deviation_warn=self._warn_deviation
             )
 
-            state.mol.SetProp("_hbond_donor_names", ",".join(donors_ccd) if donors_ccd else "")
-            state.mol.SetProp("_hbond_acceptor_names", ",".join(acceptors_ccd) if acceptors_ccd else "")
+            state.mol.SetProp("_hbond_donor_names", json.dumps(donors_ccd))
+            state.mol.SetProp("_hbond_acceptor_names", json.dumps(acceptors_ccd))
             state.mol.SetProp("_ph_aware", "true")
             state.mol.SetProp("_protonation_source", state.source_tag)
 
