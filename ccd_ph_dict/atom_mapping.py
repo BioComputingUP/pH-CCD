@@ -1,198 +1,316 @@
-"""
-Atom-mapping utilities.
-Translates between canonical SMILES (with atom-map numbers), RDKit atom
-indices, and CCD atom names so that protonated states can be matched back to the original CCD template.
-"""
+"""Match predicted heavy-atom graphs to their CCD atom identities."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set, Tuple
+from itertools import combinations
+from math import isfinite
+
 from rdkit import Chem
-from rdkit.Chem import rdFMCS
+from rdkit.Chem import rdCIPLabeler, rdMolTransforms
+
 from .models import CCDCompound
-from .utils import normalize_ccd_atom_name
 
 
-def ccd_all_atom_ids(comp: CCDCompound) -> Set[str]:
-    """Return the set of all CCD atom IDs in *comp* (used as forbidden names)."""
-    return set(comp.atoms.keys())
+_MAX_MAPPING_MATCHES = 4096
+_TETRAHEDRAL_TAGS = (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+_DOUBLE_BOND_TRANS = {
+    Chem.BondStereo.STEREOE: True,
+    Chem.BondStereo.STEREOTRANS: True,
+    Chem.BondStereo.STEREOZ: False,
+    Chem.BondStereo.STEREOCIS: False,
+}
 
 
-def assign_ccd_names(
-    ms_mol: Chem.Mol,
-    ccd_template_noH: Chem.Mol,
-    idx_to_ccd_name: Dict[int, str],
-) -> Tuple[bool, str]:
-    """
-    Assign CCD atom names to every heavy atom in *ms_mol*.
-    Strategy:
-    1. Accept preassigned heavy-atom names when already present.
-    2. Recover names from origin-tracking properties (atom-map number or ccd_origin_idx).
-    3. Fall back to MCS matching against *ccd_template_noH* when origin
-       tracking is incomplete.
+class CCDStereoMappingError(ValueError):
+    """A predicted state has no stereo-compatible mapping to the CCD frame."""
 
-    Returns (ok, mode) where mode is one of:
-    - "preassigned"
-    - "origin_props"
-    - "mcs"
-    - "mcs_ambiguous"
-    - "failed"
-    """
-    heavy_atoms = [a for a in ms_mol.GetAtoms() if a.GetAtomicNum() != 1]
-    if heavy_atoms and all(
-        a.HasProp("ccd_name") and a.GetProp("ccd_name").strip() for a in heavy_atoms
-    ):
-        return True, "preassigned"
 
-    # Clear stale names.
-    for a in ms_mol.GetAtoms():
-        if a.HasProp("ccd_name"):
-            a.ClearProp("ccd_name")
+def ccd_all_atom_ids(comp: CCDCompound) -> set[str]:
+    """Return all CCD atom IDs for use as reserved hydrogen names."""
+    return set(comp.atoms)
 
-    def _origin_idx(atom: Chem.Atom) -> Optional[int]:
-        amap = int(atom.GetAtomMapNum())
-        if amap > 0:
-            return amap - 1
-        if atom.HasProp("ccd_origin_idx"):
-            try:
-                origin_idx = int(atom.GetProp("ccd_origin_idx"))
-                if origin_idx >= 0:
-                    return origin_idx
-            except Exception:
-                pass
-        return None
 
-    # --- Origin-property assignment ---
-    heavy_count = 0
-    mapped_count = 0
-    for atom in ms_mol.GetAtoms():
-        if atom.GetAtomicNum() == 1:
-            continue
-        heavy_count += 1
-        origin_idx = _origin_idx(atom)
-        if origin_idx is None:
-            continue
-        name = idx_to_ccd_name.get(origin_idx)
-        if not name:
-            continue
-        atom.SetProp("ccd_name", normalize_ccd_atom_name(name))
-        mapped_count += 1
+def _dihedral_stereo_conflicts(
+    conformer: Chem.Conformer, references: tuple[int, int, int, int], trans: bool
+) -> bool:
+    try:
+        angle = abs(rdMolTransforms.GetDihedralDeg(conformer, *references))
+    except ValueError:
+        return True
+    return not isfinite(angle) or abs(angle - 90.0) <= 1e-3 or (angle > 90.0) != trans
 
-    mapped_names = {
-        normalize_ccd_atom_name(atom.GetProp("ccd_name"))
-        for atom in ms_mol.GetAtoms()
-        if atom.GetAtomicNum() != 1 and atom.HasProp("ccd_name")
+
+def apply_ccd_double_bond_stereo(
+    template: Chem.Mol, comp: CCDCompound
+) -> dict[tuple[str, str], str]:
+    """Seed compatible E/Z tags and report why any candidate was skipped."""
+    declarations = {
+        frozenset((bond.atom_id_1, bond.atom_id_2)): bond.stereo_config
+        for bond in comp.bonds if bond.stereo_config in {"E", "Z"}
     }
-    all_heavy_atoms_mapped = heavy_count > 0 and mapped_count == heavy_count
-    heavy_names_are_unique = len(mapped_names) == heavy_count
-    if all_heavy_atoms_mapped and heavy_names_are_unique:
-        return True, "origin_props"
+    if not declarations:
+        return {}
 
-    # --- MCS fallback ---
-    m1 = Chem.RemoveHs(Chem.Mol(ccd_template_noH))
-    ms_tmp = Chem.Mol(ms_mol)
-    for a in ms_tmp.GetAtoms():
-        if a.GetAtomicNum() != 1:
-            a.SetIntProp("_orig_ms_idx", int(a.GetIdx()))
-    m2 = Chem.RemoveHs(ms_tmp)
+    candidates = {}
+    skipped = {}
+    for stereo in Chem.FindPotentialStereo(template):
+        if stereo.type != Chem.StereoType.Bond_Double:
+            continue
+        bond = template.GetBondWithIdx(stereo.centeredOn)
+        names = (bond.GetBeginAtom().GetProp("ccd_name"), bond.GetEndAtom().GetProp("ccd_name"))
+        declared = declarations.get(frozenset(names))
+        if declared is None:
+            continue
+        left, _, right, _ = stereo.controllingAtoms
+        # A double bond can have potential stereo without two atom references,
+        # for example when one end of a C=N bond has no heavy substituent.
+        if max(left, right) >= template.GetNumAtoms():
+            skipped[names] = "missing RDKit stereo reference"
+            continue
+        bond.SetStereoAtoms(left, right)
+        bond.SetStereo(Chem.BondStereo.STEREOCIS)
+        candidates[bond.GetIdx()] = (declared, names)
+    if not candidates:
+        return skipped
 
-    def try_mcs(bond_compare, complete_rings) -> Optional[Tuple]:
-        res = rdFMCS.FindMCS(
-            [m1, m2],
-            atomCompare=rdFMCS.AtomCompare.CompareElements,
-            bondCompare=bond_compare,
-            matchValences=False,
-            ringMatchesRingOnly=True,
-            completeRingsOnly=complete_rings,
-            timeout=5,
+    # Cis relative to the chosen references can be E or Z in CIP order.
+    rdCIPLabeler.AssignCIPLabels(template, atomsToLabel=[], bondsToLabel=list(candidates))
+    conformer = template.GetConformer()
+    for index, (declared, names) in candidates.items():
+        bond = template.GetBondWithIdx(index)
+        if not bond.HasProp("_CIPCode"):
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
+            skipped[names] = "could not assign an E/Z label"
+            continue
+        trans = bond.GetProp("_CIPCode").upper() != declared
+        bond.ClearProp("_CIPCode")
+        left, right = bond.GetStereoAtoms()
+        references = (left, bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), right)
+        if _dihedral_stereo_conflicts(conformer, references, trans):
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
+            skipped[names] = "coordinates do not support declared E/Z"
+        elif trans:
+            bond.SetStereo(Chem.BondStereo.STEREOTRANS)
+    return skipped
+
+
+def _double_bond_stereo_conflicts(
+    source: Chem.Bond,
+    target: Chem.Bond,
+    match: tuple[int, ...],
+    conformer: Chem.Conformer | None,
+) -> bool:
+    target_trans = _DOUBLE_BOND_TRANS.get(target.GetStereo())
+    if target_trans is None:
+        return False
+
+    begin, end = source.GetBeginAtomIdx(), source.GetEndAtomIdx()
+    refs = tuple(target.GetStereoAtoms())
+    if len(refs) != 2:
+        return True
+    left, right = refs if target.GetBeginAtomIdx() == match[begin] else refs[::-1]
+
+    if conformer is not None:
+        # Use the predicted reference atoms in the actual CCD frame. Their
+        # priority can change on protonation, and a double bond can move.
+        try:
+            references = (match.index(left), begin, end, match.index(right))
+        except ValueError:
+            return True
+        return _dihedral_stereo_conflicts(conformer, references, target_trans)
+
+    source_trans = _DOUBLE_BOND_TRANS.get(source.GetStereo())
+    if source_trans is None:
+        return False
+    source_left, source_right = source.GetStereoAtoms()
+    switched_reference = (match[source_left] != left) != (match[source_right] != right)
+    return (source_trans != target_trans) != switched_reference
+
+
+def _mapping_score(
+    template: Chem.Mol,
+    predicted: Chem.Mol,
+    match: tuple[int, ...],
+    conformer: Chem.Conformer | None,
+) -> tuple[int, int, int]:
+    """Prefer compatible stereochemistry and fewer changes to CCD chemistry."""
+    stereo_changes = atom_changes = bond_changes = 0
+    for source, idx in zip(template.GetAtoms(), match):
+        target = predicted.GetAtomWithIdx(idx)
+        atom_changes += source.GetFormalCharge() != target.GetFormalCharge()
+        atom_changes += source.GetTotalNumHs() != target.GetTotalNumHs(includeNeighbors=True)
+        atom_changes += source.GetIsAromatic() != target.GetIsAromatic()
+        if source.GetChiralTag() in _TETRAHEDRAL_TAGS and target.GetChiralTag() in _TETRAHEDRAL_TAGS:
+            neighbor_order = {atom.GetIdx(): i for i, atom in enumerate(target.GetNeighbors())}
+            mapped_order = [neighbor_order[match[atom.GetIdx()]] for atom in source.GetNeighbors()]
+            odd = sum(i > j for i, j in combinations(mapped_order, 2)) % 2
+            stereo_changes += (source.GetChiralTag() != target.GetChiralTag()) != bool(odd)
+
+    for bond in template.GetBonds():
+        target = predicted.GetBondBetweenAtoms(match[bond.GetBeginAtomIdx()], match[bond.GetEndAtomIdx()])
+        stereo_changes += _double_bond_stereo_conflicts(bond, target, match, conformer)
+        bond_changes += bond.GetBondType() != target.GetBondType()
+        bond_changes += bond.GetIsAromatic() != target.GetIsAromatic()
+    return stereo_changes, bond_changes + atom_changes, bond_changes
+
+
+def _assigned_chemistry(
+    template: Chem.Mol, predicted: Chem.Mol, match: tuple[int, ...]
+) -> tuple[tuple, tuple]:
+    """Describe the predicted atoms and bonds in CCD order."""
+    atoms = tuple(
+        (
+            atom.GetFormalCharge(),
+            atom.GetTotalNumHs(includeNeighbors=True),
+            atom.GetIsAromatic(),
+            atom.GetNumRadicalElectrons(),
         )
-        if not res.smartsString:
-            return None
-        patt = Chem.MolFromSmarts(res.smartsString)
-        if patt is None:
-            return None
+        for atom in (predicted.GetAtomWithIdx(idx) for idx in match)
+    )
+    bonds = tuple(
+        (bond.GetBondType(), bond.GetIsAromatic(), bond.GetIsConjugated(), bond.GetStereo())
+        for bond in (
+            predicted.GetBondBetweenAtoms(match[b.GetBeginAtomIdx()], match[b.GetEndAtomIdx()])
+            for b in template.GetBonds()
+        )
+    )
+    return atoms, bonds
 
-        match1_all = m1.GetSubstructMatches(patt, uniquify=False)
-        match2_all = m2.GetSubstructMatches(patt, uniquify=False)
-        if not match1_all or not match2_all:
-            return None
 
-        valid_pairings: List[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[str, ...]]] = []
-        unique_sigs: Set[Tuple[str, ...]] = set()
+def map_to_ccd_template(
+    predicted: Chem.Mol, template: Chem.Mol
+) -> tuple[Chem.Mol, bool, bool]:
+    """Map heavy atoms to CCD order, keeping any supported explicit H atoms."""
+    retained_h = [atom for atom in predicted.GetAtoms() if atom.GetAtomicNum() == 1]
+    for atom in retained_h:
+        if atom.GetIsotope() or atom.GetFormalCharge() or atom.GetDegree() != 1:
+            raise ValueError("Unsupported explicit hydrogen in pKasso state")
+        parent = atom.GetNeighbors()[0]
+        if (
+            parent.GetAtomicNum() not in (15, 16)
+            or parent.GetChiralTag() not in (
+                Chem.ChiralType.CHI_SQUAREPLANAR,
+                Chem.ChiralType.CHI_TRIGONALBIPYRAMIDAL,
+                Chem.ChiralType.CHI_OCTAHEDRAL,
+            )
+        ):
+            raise ValueError("Unsupported explicit hydrogen in pKasso state")
 
-        for match1 in sorted(match1_all):
-            if len(match1) != m2.GetNumAtoms():
+    # Each retained H has exactly one bond to a heavy atom, so the counts
+    # and query below compare heavy-atom graphs while keeping the stereo ligand.
+    if (
+        template.GetNumAtoms() != predicted.GetNumAtoms() - len(retained_h)
+        or template.GetNumBonds() != predicted.GetNumBonds() - len(retained_h)
+        or not template.GetNumAtoms()
+    ):
+        raise ValueError("pKasso changed the heavy-atom or bond count")
+
+    # Exact element/isotope queries and generic bonds allow proton transfers,
+    # resonance and tautomerization while requiring a full graph isomorphism.
+    query = Chem.RWMol(template)
+    for atom in template.GetAtoms():
+        query.ReplaceAtom(
+            atom.GetIdx(),
+            Chem.AtomFromSmarts(f"[{atom.GetIsotope()}#{atom.GetAtomicNum()}]"),
+        )
+    params = Chem.AdjustQueryParameters()
+    params.makeBondsGeneric = True
+    params.adjustDegree = False
+    query = Chem.AdjustQueryProperties(query, params)
+    max_matches = _MAX_MAPPING_MATCHES
+    matches = predicted.GetSubstructMatches(query, uniquify=False, maxMatches=max_matches)
+    if not matches:
+        raise ValueError("pKasso changed heavy-atom identity or connectivity")
+
+    conformer = template.GetConformer() if template.GetNumConformers() else None
+    if conformer is not None and not conformer.Is3D():
+        conformer = None
+    if len(matches) == max_matches and not any(
+        _mapping_score(template, predicted, match, conformer)[0] == 0 for match in matches
+    ):
+        # Symmetric branches can fill the cap before a stereo-compatible match.
+        for atom in template.GetAtoms():
+            if atom.GetChiralTag() in _TETRAHEDRAL_TAGS:
+                query.GetAtomWithIdx(atom.GetIdx()).SetChiralTag(atom.GetChiralTag())
+        for bond in template.GetBonds():
+            if bond.GetStereo() in _DOUBLE_BOND_TRANS:
+                query_bond = query.GetBondWithIdx(bond.GetIdx())
+                # RDKit uses the bond type for stereo matching. The query
+                # predicate remains generic so bond order can still change.
+                query_bond.SetBondType(Chem.BondType.DOUBLE)
+                query_bond.SetStereoAtoms(*bond.GetStereoAtoms())
+                query_bond.SetStereo(bond.GetStereo())
+        stereo_params = Chem.SubstructMatchParameters()
+        stereo_params.uniquify = False
+        stereo_params.maxMatches = max_matches
+        stereo_params.useChirality = True
+        stereo_params.specifiedStereoQueryMatchesUnspecified = True
+        matches = predicted.GetSubstructMatches(query, stereo_params)
+        if not matches:
+            raise CCDStereoMappingError("pKasso stereochemistry conflicts with CCD atom mapping")
+
+    # Rank equally good assignments by predicted chemistry in CCD atom order.
+    # This keeps asymmetric features on the same CCD atoms if RDKit reorders
+    # the prediction. Use indices only when the predicted atoms are equivalent.
+    ranks = Chem.CanonicalRankAtoms(predicted, breakTies=False)
+    best_score = None
+    best_match = ()
+    best_chemistry = None
+    ambiguous = False
+    for match in matches:
+        score = _mapping_score(template, predicted, match, conformer)
+        if best_score is None or score < best_score:
+            best_score, best_match = score, match
+            best_chemistry = None
+            ambiguous = False
+        elif score == best_score:
+            if not ambiguous:
+                if best_chemistry is None:
+                    best_chemistry = _assigned_chemistry(template, predicted, best_match)
+                ambiguous = _assigned_chemistry(template, predicted, match) != best_chemistry
+            match_key = tuple(ranks[idx] for idx in match), match
+            best_key = tuple(ranks[idx] for idx in best_match), best_match
+            if match_key < best_key:
+                best_match = match
+    if best_score[0]:
+        raise CCDStereoMappingError("pKasso stereochemistry conflicts with CCD atom mapping")
+
+    for atom in retained_h:
+        parent = atom.GetNeighbors()[0]
+        source = template.GetAtomWithIdx(best_match.index(parent.GetIdx()))
+        if (
+            source.GetFormalCharge() != parent.GetFormalCharge()
+            or source.GetTotalNumHs() != parent.GetTotalNumHs(includeNeighbors=True)
+            or any(
+                bond.GetBondType()
+                != predicted.GetBondBetweenAtoms(
+                    parent.GetIdx(), best_match[bond.GetOtherAtomIdx(source.GetIdx())]
+                ).GetBondType()
+                for bond in source.GetBonds()
+            )
+        ):
+            raise ValueError("Retained hydrogen site differs from the CCD template")
+
+    atom_order = best_match + tuple(atom.GetIdx() for atom in retained_h)
+    mapped = Chem.RenumberAtoms(predicted, atom_order)
+    # pKasso's export has a 2D depiction. Geometry comes from the CCD template.
+    mapped.RemoveAllConformers()
+    for source, target in zip(template.GetAtoms(), mapped.GetAtoms()):
+        for name, value in source.GetPropsAsDict(autoConvertStrings=False).items():
+            if name == "molAtomMapNumber":
                 continue
-            for match2 in sorted(match2_all):
-                if len(match2) != len(match1) or len(match2) != m2.GetNumAtoms():
-                    continue
-                by_ms_idx: Dict[int, str] = {}
-                valid = True
-                for i1, i2 in zip(match1, match2):
-                    name = idx_to_ccd_name.get(i1)
-                    if not name:
-                        valid = False
-                        break
-                    name = normalize_ccd_atom_name(name)
-                    a2 = m2.GetAtomWithIdx(i2)
-                    if not a2.HasProp("_orig_ms_idx"):
-                        valid = False
-                        break
-                    ms_idx = int(a2.GetIntProp("_orig_ms_idx"))
-                    by_ms_idx[ms_idx] = name
-                if not valid:
-                    continue
-                sig = tuple(name for _, name in sorted(by_ms_idx.items()))
-                valid_pairings.append((match1, match2, sig))
-                unique_sigs.add(sig)
-
-        if not valid_pairings:
-            return None
-
-        match1 = min(cand_match1 for cand_match1, _, _ in valid_pairings)
-
-        # Choose the deterministically best match for m2.
-        best_match2 = None
-        best_sig = None
-        for cand_match1, match2, sig in valid_pairings:
-            if cand_match1 != match1:
-                continue
-            if best_sig is None or sig < best_sig:
-                best_sig = sig
-                best_match2 = match2
-
-        return (match1, best_match2, len(unique_sigs) > 1) if best_match2 else None
-
-    mcs_match = try_mcs(rdFMCS.BondCompare.CompareOrder, True)
-    if mcs_match is None:
-        mcs_match = try_mcs(rdFMCS.BondCompare.CompareAny, True)
-    if mcs_match is None:
-        return False, "failed"
-
-    match1, match2, is_ambiguous = mcs_match
-
-    # Apply names from MCS to m2.
-    for i1, i2 in zip(match1, match2):
-        name = idx_to_ccd_name.get(i1)
-        if not name:
-            return False, "failed"
-        m2.GetAtomWithIdx(i2).SetProp("ccd_name", normalize_ccd_atom_name(name))
-
-    # Transfer names from m2 back to ms_mol.
-    for i2 in range(m2.GetNumAtoms()):
-        a2 = m2.GetAtomWithIdx(i2)
-        if not a2.HasProp("_orig_ms_idx") or not a2.HasProp("ccd_name"):
-            return False, "failed"
-        ms_idx = int(a2.GetIntProp("_orig_ms_idx"))
-        if ms_idx < 0 or ms_idx >= ms_mol.GetNumAtoms():
-            return False, "failed"
-        a_ms = ms_mol.GetAtomWithIdx(ms_idx)
-        if a_ms.GetAtomicNum() == 1:
-            return False, "failed"
-        a_ms.SetProp("ccd_name", normalize_ccd_atom_name(a2.GetProp("ccd_name")))
-
-    # Final validation.
-    for a in ms_mol.GetAtoms():
-        if a.GetAtomicNum() != 1 and not a.HasProp("ccd_name"):
-            return False, "failed"
-    return True, ("mcs_ambiguous" if is_ambiguous else "mcs")
+            if isinstance(value, bool):
+                target.SetBoolProp(name, value)
+            elif isinstance(value, int):
+                if value < 2**31:
+                    target.SetIntProp(name, value)
+                else:
+                    target.SetUnsignedProp(name, value)
+            elif isinstance(value, float):
+                target.SetDoubleProp(name, value)
+            elif isinstance(value, str):
+                target.SetProp(name, value)
+        monomer_info = source.GetMonomerInfo()
+        if monomer_info is not None:
+            target.SetMonomerInfo(monomer_info)
+    return mapped, ambiguous, len(matches) == max_matches

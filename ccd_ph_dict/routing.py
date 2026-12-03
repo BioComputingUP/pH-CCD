@@ -55,11 +55,10 @@ class ProcessingRoute:
     overlay_base: Optional[str] = None
 
     @property
-    def requires_molscrub(self) -> bool:
+    def requires_pkasso(self) -> bool:
         return self.kind in {
             ProcessingRouteKind.STANDARD_PH_MODEL,
             ProcessingRouteKind.BIOPOLYMER_LIKE_PH_MODEL,
-            # Amino acids and nucleotides do not use Molscrub
         }
 
     @property
@@ -153,7 +152,7 @@ def classify_processing_route(comp: CCDCompound) -> ProcessingRoute:
     if overlay_base:
         return ProcessingRoute(
             kind=ProcessingRouteKind.BIOPOLYMER_LIKE_PH_MODEL,
-            engine_label="molscrub_with_nucleobase_overlay",
+            engine_label="pkasso_with_nucleobase_overlay",
             overlay_base=overlay_base,
         )
 
@@ -166,7 +165,7 @@ def classify_processing_route(comp: CCDCompound) -> ProcessingRoute:
 
     return ProcessingRoute(
         kind=ProcessingRouteKind.STANDARD_PH_MODEL,
-        engine_label="molscrub",
+        engine_label="pkasso",
     )
 
 

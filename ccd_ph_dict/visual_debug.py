@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 import gemmi
 from rdkit import Chem
 from rdkit.Geometry import Point3D
@@ -173,6 +173,7 @@ def write_rdkit_mol_to_mmcif(
     checkpoint: str,
     metadata: Optional[Mapping[str, object]] = None,
     name_overrides: Optional[Dict[int, str]] = None,
+    unplaced_atom_indices: Collection[int] = (),
 ) -> str:
     """Write an RDKit conformer to mmCIF with normalized atom names."""
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -203,14 +204,17 @@ def write_rdkit_mol_to_mmcif(
 
     atom_names = {}
     for serial, atom in enumerate(mol.GetAtoms(), start=1):
-        pos = conf.GetAtomPosition(atom.GetIdx())
+        idx = atom.GetIdx()
+        xyz = ("?", "?", "?") if idx in unplaced_atom_indices else tuple(
+            f"{value:.4f}" for value in conf.GetAtomPosition(idx)
+        )
         atom_name = _atom_name(atom, serial, name_overrides)
-        atom_names[atom.GetIdx()] = atom_name
+        atom_names[idx] = atom_name
         atom_site.add_row([
             "ATOM", str(serial), atom.GetSymbol(),
             atom_name,
             ".", compound_id, "A", "1", "1", "?",
-            f"{float(pos.x):.4f}", f"{float(pos.y):.4f}", f"{float(pos.z):.4f}",
+            *xyz,
             "1.00", "0.00", "1",
         ])
 
@@ -480,6 +484,7 @@ class VisualDebugSession:
         metadata: Optional[Mapping[str, object]] = None,
         name_overrides: Optional[Dict[int, str]] = None,
         state_id: Optional[str] = None,
+        unplaced_atom_indices: Collection[int] = (),
     ) -> None:
         if not self.enabled or mol is None:
             return
@@ -498,6 +503,7 @@ class VisualDebugSession:
                     label,
                     metadata=metadata,
                     name_overrides=name_overrides,
+                    unplaced_atom_indices=unplaced_atom_indices,
                 ),
                 metadata,
                 pH,

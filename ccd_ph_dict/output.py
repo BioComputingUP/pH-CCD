@@ -11,8 +11,13 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from rdkit import Chem
 
-from .constants import ProtonationSource
-from .geometry import assign_h_names_ccd_style, build_rdkit_geometry_entries
+from .constants import DeviationCode, ProtonationSource
+from .geometry import (
+    assign_h_names_ccd_style,
+    build_rdkit_geometry_entries,
+    repair_hydrogen_clashes,
+    restore_origin_hydrogen_positions,
+)
 from .hbond import compute_atom_formal_charges, compute_charge_summary_from_ccd
 from .models import CCDCompound
 from .pymol_geometry import extract_fixed_ccd_pymol_geometry_and_hbond
@@ -81,16 +86,16 @@ def _state_model_metadata(
             "Fixed CCD compound: one CCD-preserved state for all pH values",
         )
 
-    if engine == "molscrub_with_nucleobase_overlay":
+    if engine == "pkasso_with_nucleobase_overlay":
         return (
             "rule_based_state_lookup",
-            "molscrub protonation rules are applied to the full molecule, then "
+            "pKasso MolGpKa selects the predominant microstate at each pH, then "
             "nucleobase protonation is replaced by the internal nucleotide pKa model",
         )
-    if engine == "molscrub":
+    if engine == "pkasso":
         return (
             "rule_based_state_lookup",
-            "molscrub protonation rules are applied deterministically to select one form per pH",
+            "pKasso MolGpKa selects the predominant microstate at each pH",
         )
     return "rule_based_state_lookup", "Rule-based protonation by pH; deterministic lookup"
 
@@ -122,7 +127,7 @@ def make_output_record(
     states: List[dict],
     ph_map: Dict[str, str],
     num_discovered_states: int = 0,
-    engine: str = "molscrub",
+    engine: str = "pkasso",
     recovery: Optional[ProcessingRecoveryKind] = None,
 ) -> dict:
     """
@@ -301,10 +306,37 @@ def _build_one_state_record(
         )
 
     molH = pick.molH
+    ccd_atom_xyz = {
+        "ccd_ideal": processor.ccd_ideal_atom_xyz,
+        "ccd_model": processor.ccd_model_atom_xyz,
+    }.get(processor.template_coord_source)
     hidx_to_name = assign_h_names_ccd_style(
-        molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids
+        molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids, ccd_atom_xyz=ccd_atom_xyz
     )
-    all_h_entries = build_rdkit_geometry_entries(molH, hidx_to_name)
+    unplaced_h_indices = restore_origin_hydrogen_positions(molH, hidx_to_name, ccd_atom_xyz)
+    if unplaced_h_indices:
+        processor.omitted_h_counts[final_state_id] = len(unplaced_h_indices)
+    repaired, clash_reason = repair_hydrogen_clashes(
+        molH,
+        unplaced_h_indices=unplaced_h_indices,
+        fixed_h_indices=[atom.GetIdx() for atom in state_mol.GetAtoms() if atom.GetAtomicNum() == 1],
+    )
+    clash_info = {}
+    if repaired is not molH:
+        molH = repaired
+        hidx_to_name = assign_h_names_ccd_style(
+            molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids, ccd_atom_xyz=ccd_atom_xyz
+        )
+        clash_info["hydrogen_clash_status"] = "repaired"
+    elif clash_reason is not None:
+        clash_info = {"hydrogen_clash_status": "unresolved", "hydrogen_clash_reason": clash_reason}
+        processor._warn_deviation(
+            DeviationCode.UNRESOLVED_H_CLASH,
+            f"Hydrogen clash in {smiles}: {clash_reason}",
+        )
+    all_h_entries = build_rdkit_geometry_entries(
+        molH, hidx_to_name, unplaced_h_indices=unplaced_h_indices
+    )
     processor.visual_debug.mol3d(
         f"state_{final_state_id}_rdkit_geometry",
         molH,
@@ -314,14 +346,17 @@ def _build_one_state_record(
             "smiles_canonical": smiles,
             "protonation_source": protonation_source,
             "conformer_method": pick.method,
+            **clash_info,
         },
         name_overrides={idx: name for idx, (name, _) in hidx_to_name.items()},
+        unplaced_atom_indices=unplaced_h_indices,
         state_id=final_state_id,
     )
     conformer_info = {
         "embed_method": pick.method,
         "seed": pick.seed,
         "nconf": 1,
+        **clash_info,
     }
 
     ph_aware = state_mol.HasProp("_ph_aware") and state_mol.GetProp("_ph_aware") == "true"

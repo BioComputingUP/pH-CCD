@@ -6,11 +6,19 @@ from __future__ import annotations
 
 import re
 from math import isfinite
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+import numpy as np
 from rdkit import Chem, rdBase
-from rdkit.Chem import rdDistGeom, rdMolTransforms
+from rdkit.Chem import rdDistGeom, rdForceFieldHelpers, rdMolTransforms
+from rdkit.Geometry import Point3D
 
+from .constants import (
+    H_CLASH_MMFF_MAX_ITERATIONS,
+    H_H_CLASH_DISTANCE,
+    H_HEAVY_CLASH_RADIUS_FRACTION,
+    METALS,
+)
 from .models import ConformerPick
 from .utils import normalize_ccd_atom_name
 
@@ -94,16 +102,56 @@ def build_ccd_heavy_to_hnames(mol_ccd: Chem.Mol) -> Dict[str, List[str]]:
     return heavy_to_h
 
 
+def _methylene_names_reversed(
+    carbon: Chem.Atom,
+    h_indices: list[int],
+    names: list[str],
+    conf: Chem.Conformer,
+    ccd_atom_xyz: Mapping[str, tuple[float, float, float]],
+) -> bool:
+    """Check whether the two CCD names belong on the opposite generated H atoms."""
+    neighbors = _heavy_neighbors(carbon)
+    if (
+        carbon.GetAtomicNum() != 6
+        or len(neighbors) != 2
+        or any(bond.GetBondType() != Chem.BondType.SINGLE for bond in carbon.GetBonds())
+        or any(name not in ccd_atom_xyz for name in names)
+    ):
+        return False
+
+    center = conf.GetAtomPosition(carbon.GetIdx())
+    first, second = (conf.GetAtomPosition(atom.GetIdx()) - center for atom in neighbors)
+    normal = first.CrossProduct(second)
+    normal_sq = normal.LengthSq()
+    if not isfinite(normal_sq) or normal_sq <= 1e-12:
+        return False
+    normal.Normalize()
+
+    # Both sets of coordinates share this plane through the CCD heavy atoms.
+    generated = [normal.DotProduct(conf.GetAtomPosition(idx) - center) for idx in h_indices]
+    reference = [normal.DotProduct(Point3D(*ccd_atom_xyz[name]) - center) for name in names]
+    if any(not isfinite(side) or abs(side) <= 1e-3 for side in generated + reference):
+        return False
+    return (
+        generated[0] * generated[1] < 0
+        and reference[0] * reference[1] < 0
+        and generated[0] * reference[0] < 0
+    )
+
+
 def assign_h_names_ccd_style(
     molH: Chem.Mol,
     ccd_heavy_to_hnames: Dict[str, List[str]],
     forbidden_ids: Set[str],
+    *,
+    ccd_atom_xyz: Optional[Mapping[str, tuple[float, float, float]]] = None,
 ) -> Dict[int, Tuple[str, str]]:
     """
     Assign CCD-style names to every hydrogen in molH.
     Names are drawn from ccd_heavy_to_hnames (the pool from the CCD template)
     when possible; otherwise a synthetic name is generated that does not collide
     with any CCD atom ID in forbidden_ids.
+    CCD coordinates in the conformer's frame resolve the order of methylene names.
     Returns {h_atom_index: (name, source)} where *source* is either "ccd" or "synthetic".
     """
     # Group H indices by their heavy-atom parent.
@@ -120,6 +168,7 @@ def assign_h_names_ccd_style(
 
     used: Set[str] = set()
     hidx_to_name: Dict[int, Tuple[str, str]] = {}
+    conf = molH.GetConformer() if ccd_atom_xyz and molH.GetNumConformers() else None
 
     for hv in sorted(heavy_to_hidxs):
         heavy_atom = molH.GetAtomWithIdx(hv)
@@ -132,9 +181,17 @@ def assign_h_names_ccd_style(
             for name in ccd_heavy_to_hnames.get(heavy_ccd, [])
         )
         pool = [name for name in dict.fromkeys(normalized_names) if name and name not in used]
+        h_indices = heavy_to_hidxs[hv]
+        if (
+            conf is not None
+            and ccd_atom_xyz
+            and len(h_indices) == len(pool) == 2
+            and _methylene_names_reversed(heavy_atom, h_indices, pool, conf, ccd_atom_xyz)
+        ):
+            pool.reverse()
         base = ccd_like_h_base(heavy_ccd)
 
-        for i, hidx in enumerate(heavy_to_hidxs[hv]):
+        for i, hidx in enumerate(h_indices):
             if i < len(pool):
                 name, source = pool[i], "ccd"
             else:
@@ -149,6 +206,117 @@ def assign_h_names_ccd_style(
         hidx_to_name[h_idx] = (name, "synthetic")
 
     return hidx_to_name
+
+
+def restore_origin_hydrogen_positions(
+    mol: Chem.Mol,
+    hidx_to_name: Mapping[int, tuple[str, str]],
+    ccd_atom_xyz: Optional[Mapping[str, tuple[float, float, float]]],
+) -> set[int]:
+    """Replace RDKit's origin placeholders with named CCD positions when available."""
+    conf = mol.GetConformer()
+    unplaced = set()
+    ccd_atom_xyz = ccd_atom_xyz or {}
+    for idx, (name, source) in hidx_to_name.items():
+        if conf.GetAtomPosition(idx).LengthSq() != 0:
+            continue
+        xyz = ccd_atom_xyz.get(name) if source == "ccd" else None
+        if xyz is None or not all(isfinite(value) for value in xyz):
+            unplaced.add(idx)
+        else:
+            conf.SetAtomPosition(idx, Point3D(*xyz))
+    return unplaced
+
+
+def tetrahedral_coordinate_conflicts(mol: Chem.Mol) -> list[str]:
+    """Find specified tetrahedral centers whose coordinates disagree with their tags."""
+    tags = {Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW}
+    centers = [atom for atom in mol.GetAtoms() if atom.GetChiralTag() in tags]
+    if not centers:
+        return []
+    perceived = Chem.Mol(mol)
+    Chem.AssignAtomChiralTagsFromStructure(perceived)
+    return [
+        atom.GetProp("ccd_name") if atom.HasProp("ccd_name") else str(atom.GetIdx())
+        for atom in centers
+        if atom.GetChiralTag() != perceived.GetAtomWithIdx(atom.GetIdx()).GetChiralTag()
+    ]
+
+
+def repair_hydrogen_clashes(
+    mol: Chem.Mol,
+    *,
+    unplaced_h_indices: Collection[int] = (),
+    fixed_h_indices: Collection[int] = (),
+) -> tuple[Chem.Mol, Optional[str]]:
+    """Return a repaired copy if needed, or the input and any unresolved reason."""
+    atomic_numbers = np.array([atom.GetAtomicNum() for atom in mol.GetAtoms()])
+    hydrogen = atomic_numbers == 1
+    if not hydrogen.any():
+        return mol, None
+
+    positions = mol.GetConformer().GetPositions()
+    usable = np.isfinite(positions).all(axis=1)
+    usable[list(unplaced_h_indices)] = False
+    # Omit bonded and angle partners (1–2 and 1–3 pairs).
+    first, second = np.nonzero(np.triu(
+        (Chem.GetDistanceMatrix(mol) >= 3)
+        & (hydrogen[:, None] | hydrogen[None, :])
+        & (usable[:, None] & usable[None, :]),
+        k=1,
+    ))
+    table = Chem.GetPeriodicTable()
+    radii = np.array([table.GetRvdw(int(z)) for z in atomic_numbers])
+    cutoff = np.where(
+        hydrogen[first] & hydrogen[second],
+        H_H_CLASH_DISTANCE,
+        H_HEAVY_CLASH_RADIUS_FRACTION * (radii[first] + radii[second]),
+    )
+
+    def has_clash(coords: np.ndarray) -> bool:
+        distances = np.linalg.norm(coords[first] - coords[second], axis=1)
+        return bool(np.any(distances < cutoff))
+
+    if not has_clash(positions):
+        return mol, None
+    if not usable.all():
+        return mol, "the conformer has unplaced atoms"
+
+    trial = Chem.Mol(mol)
+    fixed = ~hydrogen
+    fixed[list(fixed_h_indices)] = True
+    try:
+        with rdBase.BlockLogs():
+            Chem.GetSymmSSSR(trial)
+            properties = rdForceFieldHelpers.MMFFGetMoleculeProperties(trial)
+            if properties is None:
+                return mol, "MMFF parameters are unavailable"
+            force_field = rdForceFieldHelpers.MMFFGetMoleculeForceField(
+                trial, properties, ignoreInterfragInteractions=False
+            )
+            if force_field is None:
+                return mol, "MMFF could not build a force field for the conformer"
+            for idx in np.flatnonzero(fixed):
+                force_field.AddFixedPoint(int(idx))
+            force_field.Initialize()
+            status = force_field.Minimize(maxIts=H_CLASH_MMFF_MAX_ITERATIONS)
+    except (RuntimeError, ValueError) as exc:
+        return mol, f"MMFF failed ({type(exc).__name__})"
+
+    if status != 0:
+        return mol, "MMFF did not converge"
+    optimized = trial.GetConformer().GetPositions()
+    if not np.isfinite(optimized).all() or not np.array_equal(positions[fixed], optimized[fixed]):
+        return mol, "MMFF produced invalid coordinates or moved fixed atoms"
+    if has_clash(optimized):
+        return mol, "a short nonbonded contact remains after MMFF"
+
+    # MMFF typing can change aromatic flags on its input. Transfer only coordinates.
+    repaired = Chem.Mol(mol)
+    repaired.GetConformer().SetPositions(optimized)
+    if tetrahedral_coordinate_conflicts(repaired):
+        return mol, "the relaxed coordinates disagree with the state's stereochemistry"
+    return repaired, None
 
 
 # REFERENCE-ATOM SELECTION FOR GEOMETRY MEASUREMENTS
@@ -208,12 +376,22 @@ def blank_h_geometry_entry(h_name: str, name_source: str) -> dict:
 
 
 def build_rdkit_geometry_entries(
-    mol: Chem.Mol, hidx_to_name: Dict[int, Tuple[str, str]]
+    mol: Chem.Mol,
+    hidx_to_name: Dict[int, Tuple[str, str]],
+    *,
+    unplaced_h_indices: Collection[int] = (),
 ) -> List[dict]:
-    """Measure named explicit hydrogens in the selected conformer."""
+    """Measure named explicit hydrogens with known positions in the conformer."""
     conf = mol.GetConformer()
+    metal_names = {
+        _named_atom_index(atom)[0]
+        for atom in mol.GetAtoms()
+        if atom.GetSymbol().upper() in METALS and atom.HasProp("ccd_name")
+    }
     entries = []
     for h_idx, (h_name, name_source) in hidx_to_name.items():
+        if h_idx in unplaced_h_indices:
+            continue
         entry = blank_h_geometry_entry(h_name, name_source)
         parents = _heavy_neighbors(mol.GetAtomWithIdx(h_idx))
         if not parents:
@@ -248,6 +426,7 @@ def build_rdkit_geometry_entries(
                 rdMolTransforms.GetAngleDeg, conf, h_idx, a_idx, b
             ),
             measure_dihedral=lambda b, c: _dihedral_deg(conf, h_idx, a_idx, b, c),
+            metal_reference_names=metal_names,
         )
         entries.append(entry)
     return entries
@@ -261,13 +440,15 @@ def select_best_h_geometry_entry(
     ],
     measure_angle: Callable[[Any], Optional[float]],
     measure_dihedral: Callable[[Any, Any], Optional[float]],
+    metal_reference_names: Collection[str] = (),
 ) -> dict:
     """
     Return the first measurable dihedral for a B with a measured bond angle.
 
     Try primary C candidates across all eligible B candidates before trying
     fallback C candidates. If no dihedral is measured, retain the first measured
-    bond angle or a copy of the base entry if no angle is available.
+    bond angle or a copy of the base entry if no angle is available. Prefer a
+    complete pair of nonmetal references when one is available.
     """
     best_entry = dict(base_entry)
     prepared_b_candidates = []
@@ -287,6 +468,7 @@ def select_best_h_geometry_entry(
             best_entry = candidate
         prepared_b_candidates.append((candidate, b_token, c_groups))
 
+    metal_fallback = None
     # Each candidate's C groups are ordered primary, then fallback.
     for group_index in (0, 1):
         for candidate, b_token, c_groups in prepared_b_candidates:
@@ -300,10 +482,17 @@ def select_best_h_geometry_entry(
                 if dihedral is None:
                     continue
 
-                return {
+                entry = {
                     **candidate,
                     "dihedral_ref_atom": c_name,
                     "dihedral_deg": dihedral,
                 }
+                if (
+                    candidate["angle_ref_atom"] not in metal_reference_names
+                    and c_name not in metal_reference_names
+                ):
+                    return entry
+                if metal_fallback is None:
+                    metal_fallback = entry
 
-    return best_entry
+    return metal_fallback if metal_fallback is not None else best_entry

@@ -20,6 +20,7 @@ class CCDAtom:
     charge: Optional[int]
     model_xyz: Optional[Tuple[float, float, float]] = None # fallback if ideal coordinates are unavailable
     ideal_xyz: Optional[Tuple[float, float, float]] = None # preferred when available
+    stereo_config: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -30,6 +31,7 @@ class CCDBond:
     atom_id_2: str
     order: str
     aromatic_flag: Optional[bool] = None
+    stereo_config: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -39,6 +41,7 @@ class CCDCompound:
     ccd_id: str
     atoms: Dict[str, CCDAtom] # keyed by CCD atom name
     bonds: List[CCDBond]
+    canonical_smiles: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.ccd_id = str(self.ccd_id or "").strip().upper()
