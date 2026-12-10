@@ -22,14 +22,13 @@ import dataclasses
 import json
 import logging
 from math import dist
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rdkit import Chem
 from rdkit.Chem import rdCIPLabeler
 from rdkit.Geometry import Point3D
 
 from .atom_mapping import (
-    CCDStereoMappingError,
     apply_ccd_double_bond_stereo,
     ccd_all_atom_ids,
     map_to_ccd_template,
@@ -38,6 +37,7 @@ from .constants import DeviationCode, INFORMATIONAL_DEVIATION_CODES, Protonation
 from .geometry import (
     build_ccd_heavy_to_hnames,
     embed_single_conformer,
+    hydrogen_double_bond_stereo,
     tetrahedral_coordinate_conflicts,
 )
 from .hbond import compute_hbond_donors_acceptors_ccd
@@ -218,16 +218,15 @@ class PKassoProtonator(BaseProtonator):
 
     def _scan_frame(
         self, processor: "CompoundProcessor"
-    ) -> tuple[dict[float, ProtonatedState], dict[str, str], bool]:
+    ) -> tuple[dict[float, ProtonatedState], dict[str, str]]:
         states: dict[float, ProtonatedState] = {}
         warnings: dict[str, str] = {}
-        stereo_rejected = False
         template = processor._with_template_coordinates(processor.ccd_template_noH)
         if template is None:
             warnings[DeviationCode.PKASSO_RECONSTRUCTION_FAILED] = (
-                "No complete, stereochemically compatible CCD coordinate template is available"
+                "No complete CCD coordinate template is available"
             )
-            return states, warnings, stereo_rejected
+            return states, warnings
 
         mapped_states: Dict[str, Optional[ProtonatedState]] = {}
 
@@ -235,16 +234,17 @@ class PKassoProtonator(BaseProtonator):
             warnings.setdefault(DeviationCode.PKASSO_PREDICTION_WARNING, message)
 
         try:
+            Chem.AssignStereochemistryFrom3D(template)
             skipped = apply_ccd_double_bond_stereo(template, processor.comp)
-            Chem.AssignStereochemistryFrom3D(template, replaceExistingTags=False)
-            unresolved = {tuple(sorted(site)): reason for site, reason in skipped.items()}
-            for site, label in processor._ccd_cip_labels(template).items():
-                declared = processor.ccd_stereo[site]
-                if label != declared:
-                    unresolved.setdefault(site, f"CCD declares {declared}, input gives {label}")
+            ccd_xyz = {
+                "ccd_ideal": processor.ccd_ideal_atom_xyz,
+                "ccd_model": processor.ccd_model_atom_xyz,
+            }.get(processor.template_coord_source, {})
+            processor.hydrogen_bond_stereo = hydrogen_double_bond_stereo(processor.mol_ccd, ccd_xyz)
+            unresolved = processor._unassigned_ccd_stereo(template, skipped)
             if unresolved:
                 warnings[DeviationCode.CCD_STEREO_UNRESOLVED] = (
-                    "Unresolved CCD stereo at "
+                    "Could not assign template stereo at "
                     + ", ".join(f"{'–'.join(site)} ({reason})" for site, reason in unresolved.items())
                 )
             processor.visual_debug.smiles(
@@ -260,9 +260,8 @@ class PKassoProtonator(BaseProtonator):
             for pH, smiles, predicted in scan_with_pkasso(template, processor.pH_grid, report_warning):
                 if smiles not in mapped_states:
                     try:
-                        mapped_states[smiles] = self._map_state(predicted, template, smiles, warnings)
+                        mapped_states[smiles] = self._map_state(processor, predicted, template, smiles, warnings)
                     except (ValueError, RuntimeError) as exc:
-                        stereo_rejected |= isinstance(exc, CCDStereoMappingError)
                         mapped_states[smiles] = None
                         warnings.setdefault(DeviationCode.PKASSO_RECONSTRUCTION_FAILED, f"{smiles}: {exc}")
                 state = mapped_states[smiles]
@@ -272,16 +271,22 @@ class PKassoProtonator(BaseProtonator):
             states.clear()
             warnings[DeviationCode.PKASSO_PREDICTION_FAILED] = f"pKasso scan failed ({type(exc).__name__}): {exc}"
             processor.logger.debug("%s: pKasso scan raised an exception", processor.comp.ccd_id, exc_info=True)
-        return states, warnings, stereo_rejected
+        return states, warnings
 
     @staticmethod
     def _map_state(
-        predicted: Chem.Mol, template: Chem.Mol, smiles: str, warnings: dict[str, str]
+        processor: "CompoundProcessor",
+        predicted: Chem.Mol,
+        template: Chem.Mol,
+        smiles: str,
+        warnings: dict[str, str],
     ) -> ProtonatedState:
         # Keep bond orders, aromaticity, and explicit H atoms that define stereo.
         stripped = Chem.RemoveHs(predicted, sanitize=False)
         stripped.UpdatePropertyCache()
-        mol, ambiguous, search_limit_reached = map_to_ccd_template(stripped, template)
+        mol, ambiguous, search_limit_reached = map_to_ccd_template(
+            stripped, template, with_coordinates=processor._with_template_coordinates,
+        )
         if ambiguous:
             warnings.setdefault(
                 DeviationCode.PKASSO_ATOM_MAPPING_AMBIGUITY,
@@ -389,7 +394,7 @@ class CompoundProcessor:
 
         # Pre-compute helpers that stay constant across all pH values.
         self.ccd_template_noH = Chem.RemoveHs(Chem.Mol(mol_ccd))
-        self.ccd_stereo = {
+        self.ccd_stereo: dict[tuple[str, ...], str] = {
             (name,): atom.stereo_config
             for name, atom in comp.atoms.items()
             if atom.stereo_config in {"R", "S"}
@@ -402,12 +407,13 @@ class CompoundProcessor:
         self.ccd_heavy_to_hnames = build_ccd_heavy_to_hnames(mol_ccd)
         self.ccd_model_atom_xyz, self.ccd_ideal_atom_xyz = self._build_ccd_atom_xyz()
         # State tracking across the pH loop.
-        self.pkasso_scan: Optional[tuple[dict[float, ProtonatedState], dict[str, str], bool]] = None
+        self.pkasso_scan: Optional[tuple[dict[float, ProtonatedState], dict[str, str]]] = None
         self.state_cache: Dict[str, Chem.Mol] = {}
         self.state_smiles: Dict[str, str] = {}
         self.pick_cache: Dict[str, Optional[ConformerPick]] = {}
         self.template_heavy_xyz: Optional[Dict[str, Tuple[float, float, float]]] = None
         self.template_coord_source = "unknown"
+        self.hydrogen_bond_stereo: dict[tuple[str, str, str, str], bool] = {}
         self.ph_map: Dict[str, str] = {}
         self.discovered_states: Dict[str, Set[float]] = {}
         self._visual_debug_final_state_id_by_state_id: Dict[str, str] = {}
@@ -477,28 +483,6 @@ class CompoundProcessor:
             return {name: atom_xyz[name] for name in required_names}
         return None
 
-    def _ccd_frame_labels(
-        self, atom_xyz: dict[str, tuple[float, float, float]],
-    ) -> dict[tuple[str, ...], str]:
-        # Use the original CCD chemistry, before protonation changes CIP priorities.
-        original = self.mol_ccd
-        if any(atom.GetProp("ccd_name") not in atom_xyz for atom in original.GetAtoms()):
-            original = self.ccd_template_noH
-        mol = Chem.Mol(original)
-        conf = Chem.Conformer(mol.GetNumAtoms())
-        conf.Set3D(True)
-        for atom in mol.GetAtoms():
-            xyz = atom_xyz.get(atom.GetProp("ccd_name"))
-            if xyz is None:
-                return {}
-            conf.SetAtomPosition(atom.GetIdx(), Point3D(*xyz))
-        mol.RemoveAllConformers()
-        mol.AddConformer(conf, assignId=True)
-        Chem.AssignAtomChiralTagsFromStructure(mol)
-        if any(len(site) == 2 for site in self.ccd_stereo):
-            Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=False)
-        return self._ccd_cip_labels(mol)
-
     def _ccd_cip_labels(self, mol: Chem.Mol) -> dict[tuple[str, ...], str]:
         if not self.ccd_stereo:
             return {}
@@ -512,8 +496,9 @@ class CompoundProcessor:
                 continue
             if len(site) == 1:
                 atoms[site] = by_name[site[0]]
-            else:
-                bond = mol.GetBondBetweenAtoms(*(by_name[name].GetIdx() for name in site))
+            elif len(site) == 2:
+                first, second = site
+                bond = mol.GetBondBetweenAtoms(by_name[first].GetIdx(), by_name[second].GetIdx())
                 if bond is not None:
                     bonds[site] = bond
 
@@ -530,56 +515,59 @@ class CompoundProcessor:
         }
         return {
             site: label.upper() for site, label in labels.items()
-            if label in {"R", "S"} or label.upper() in {"E", "Z"}
+            if label.upper() in {"R", "S", "E", "Z"}
         }
 
-    def _mapped_ccd_descriptors(self) -> Iterator[tuple[Chem.Mol, dict[tuple[str, ...], str]]]:
-        graph = Chem.MolToSmiles(self.ccd_template_noH, isomericSmiles=False)
-        for smiles in self.comp.canonical_smiles:
-            descriptor = Chem.MolFromSmiles(smiles)
-            if descriptor is None or Chem.MolToSmiles(descriptor, isomericSmiles=False) != graph:
-                continue
-            try:
-                mapped, ambiguous, limited = map_to_ccd_template(descriptor, self.ccd_template_noH)
-            except (ValueError, RuntimeError):
-                continue
-            if not ambiguous and not limited:
-                yield mapped, self._ccd_cip_labels(mapped)
-
-    def _validated_ccd_frame(
-        self, atom_xyz: dict[str, tuple[float, float, float]], kind: str,
-    ) -> Optional[dict[str, tuple[float, float, float]]]:
-        heavy_xyz = self._complete_ccd_heavy_xyz(atom_xyz)
-        if heavy_xyz is None or (self.route is not None and not self.route.requires_pkasso):
-            return heavy_xyz
+    def _unassigned_ccd_stereo(
+        self, template: Chem.Mol, skipped: dict[tuple[str, str], str],
+    ) -> dict[tuple[str, ...], str]:
         if not self.ccd_stereo:
-            return heavy_xyz
+            return {}
 
-        labels = self._ccd_frame_labels(atom_xyz)
-        conflicts = {site: self.ccd_stereo[site] for site in labels if labels[site] != self.ccd_stereo[site]}
-        if not conflicts:
-            return heavy_xyz
+        def name(atom):
+            return atom.GetProp("ccd_name")
 
-        other_xyz = self.ccd_model_atom_xyz if kind == "ideal" else self.ccd_ideal_atom_xyz
-        other_labels = {}
-        if self._complete_ccd_heavy_xyz(other_xyz) is not None:
-            other_labels = self._ccd_frame_labels(other_xyz)
+        labels = self._ccd_cip_labels(template)
+        potential_sites = set()
+        for stereo in Chem.FindPotentialStereo(template):
+            if stereo.type == Chem.StereoType.Atom_Tetrahedral:
+                potential_sites.add((name(template.GetAtomWithIdx(stereo.centeredOn)),))
+            elif stereo.type == Chem.StereoType.Bond_Double:
+                bond = template.GetBondWithIdx(stereo.centeredOn)
+                potential_sites.add(tuple(sorted((name(bond.GetBeginAtom()), name(bond.GetEndAtom())))))
+        reasons = {tuple(sorted(site)): reason for site, reason in skipped.items()}
+        atoms = {name(atom): atom for atom in template.GetAtoms()}
+        checked_after_mapping = {tuple(sorted(refs[1:3])) for refs in self.hydrogen_bond_stereo}
+        unresolved = {}
+        for site, declared in self.ccd_stereo.items():
+            label = labels.get(site)
+            if label is not None:
+                if label != declared:
+                    self.logger.debug("%s: CCD declares %s at %s, template gives %s",
+                                      self.comp.ccd_id, declared, "–".join(site), label)
+            elif site in checked_after_mapping:
+                continue
+            elif site in potential_sites or site in reasons:
+                unresolved[site] = reasons.get(site, "no stereo label could be assigned")
+            elif len(site) == 1 and (atom := atoms.get(site[0])) is not None and self._is_stereogenic_allene(atom):
+                unresolved[site] = "axial allene stereo was not assigned"
+        return unresolved
 
-        corroborated = [site for site, label in conflicts.items() if other_labels.get(site) == label]
-        if not corroborated:
-            # Descriptors that leave a site unspecified contribute no vote.
-            descriptors = [labels for _, labels in self._mapped_ccd_descriptors()]
-            corroborated = [
-                site for site, label in conflicts.items()
-                if {entry[site] for entry in descriptors if site in entry} == {label}
-            ]
-        if corroborated:
-            self.logger.info(
-                "%s: CCD %s coordinates disagree with corroborated stereo at %s",
-                self.comp.ccd_id, kind, ", ".join("–".join(site) for site in sorted(corroborated)),
-            )
-            return None
-        return heavy_xyz
+    @staticmethod
+    def _is_stereogenic_allene(center: Chem.Atom) -> bool:
+        # FindPotentialStereo does not list axial allene stereo as a tetrahedral site.
+        ends = list(center.GetNeighbors())
+        if (center.GetAtomicNum() != 6 or len(ends) != 2 or any(end.GetAtomicNum() != 6 for end in ends)
+                or any(bond.GetBondType() != Chem.BondType.DOUBLE for bond in center.GetBonds())):
+            return False
+        ranks = Chem.CanonicalRankAtoms(center.GetOwningMol(), breakTies=False, includeChirality=False)
+        for end in ends:
+            substituents = [ranks[neighbor.GetIdx()] for neighbor in end.GetNeighbors()
+                            if neighbor.GetIdx() != center.GetIdx()]
+            substituents.extend([-1] * end.GetTotalNumHs())
+            if len(substituents) != 2 or substituents[0] == substituents[1]:
+                return False
+        return True
 
     def _setup_geometry_template(self) -> None:
         """
@@ -587,39 +575,21 @@ class CompoundProcessor:
         protonation states (avoids re-running ETKDG for every state).
         Preference order:
         1. CCD ideal/model coordinates.
-        2. ETKDG conformer from the template molecule.
+        2. ETKDG conformer for routes that do not require a CCD frame.
         """
         for atom_xyz, kind in (
             (self.ccd_ideal_atom_xyz, "ideal"),
             (self.ccd_model_atom_xyz, "model"),
         ):
-            heavy_xyz = self._validated_ccd_frame(atom_xyz, kind)
+            heavy_xyz = self._complete_ccd_heavy_xyz(atom_xyz)
             if heavy_xyz is not None:
                 self._use_ccd_geometry_template(heavy_xyz, kind)
                 return
 
-        template = self.ccd_template_noH
         if self.route is not None and self.route.requires_pkasso:
-            # Outside the stereo conflict path pKasso still needs a CCD frame.
-            if not any(self._complete_ccd_heavy_xyz(xyz) for xyz in (
-                self.ccd_ideal_atom_xyz, self.ccd_model_atom_xyz,
-            )):
-                return
-            # Generate a replacement frame only from a descriptor that
-            # supplies every declared configuration.
-            template = next(
-                (mol for mol, labels in self._mapped_ccd_descriptors() if labels == self.ccd_stereo),
-                None,
-            )
-            if template is None:
-                self._warn_deviation(
-                    DeviationCode.CCD_STEREO_UNRESOLVED,
-                    "CCD frames conflict with corroborated stereo and no descriptor confirms all declarations",
-                )
-                return
+            return
 
-        from_descriptor = template is not self.ccd_template_noH
-        template_pick = embed_single_conformer(template, seed=self.seed)
+        template_pick = embed_single_conformer(self.ccd_template_noH, seed=self.seed)
         if template_pick is None:
             self._warn_deviation(
                 DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED,
@@ -633,18 +603,9 @@ class CompoundProcessor:
             for atom in template_pick.molH.GetAtoms()
             if atom.GetAtomicNum() != 1 and atom.HasProp("ccd_name")
         }
-        if from_descriptor and self._ccd_frame_labels(xyz_map) != self.ccd_stereo:
-            self._warn_deviation(
-                DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED,
-                "The RDKit ETKDG template did not reproduce the corroborated CCD stereo",
-            )
-            return
-
         self.template_heavy_xyz = xyz_map
         self.template_coord_source = "rdkit_etkdg"
         message = "Using a reusable RDKit ETKDG geometry template"
-        if from_descriptor:
-            message += " from a stereo-compatible CCD descriptor"
         self._warn_deviation(DeviationCode.RDKIT_ETKDG_GEOMETRY_FALLBACK, message)
         self.visual_debug.template_xyz(
             "geometry_template_rdkit_etkdg",
@@ -805,50 +766,6 @@ class CompoundProcessor:
                 usable[pH] = (state_id, state, pick)
         return usable
 
-    def _try_model_frame(
-        self,
-        protonator: PKassoProtonator,
-        ideal_states: dict[float, tuple[str, ProtonatedState, ConformerPick]],
-        warnings: dict[str, str],
-    ) -> dict[float, tuple[str, ProtonatedState, ConformerPick]]:
-        model_xyz = self._validated_ccd_frame(self.ccd_model_atom_xyz, "model")
-        if model_xyz is None:
-            return ideal_states
-
-        ideal_xyz, ideal_scan = self.template_heavy_xyz, self.pkasso_scan
-        self._use_ccd_geometry_template(model_xyz, "model")
-        self.pkasso_scan = protonator._scan_frame(self)
-        model_warnings = self.pkasso_scan[1].copy()
-        try:
-            model_states = self._usable_states(protonator, model_warnings)
-        except ProtonatorRetry as retry:
-            self.logger.debug("%s: model frame overlay failed (%s)", self.comp.ccd_id, retry)
-            model_states = {}
-
-        # Compare the final chemistry with CCD atom identities encoded as maps.
-        # Canonical SMILES alone would treat some label swaps as identical.
-        def labelled_smiles(state: ProtonatedState) -> str:
-            mol = Chem.Mol(state.mol)
-            for atom in mol.GetAtoms():
-                if atom.HasProp("ccd_name"):
-                    atom.SetAtomMapNum(atom.GetIdx() + 1)
-            return Chem.MolToSmiles(mol)
-
-        if ideal_states.keys() < model_states.keys() and all(
-            labelled_smiles(state) == labelled_smiles(model_states[ph][1])
-            for ph, (_, state, _) in ideal_states.items()
-        ):
-            warnings.clear()
-            warnings.update(model_warnings)
-            self.logger.info("%s: recovered pH states using the CCD model frame", self.comp.ccd_id)
-            return model_states
-
-        self.template_heavy_xyz = ideal_xyz
-        self.template_coord_source = "ccd_ideal"
-        self.pkasso_scan = ideal_scan
-        self.logger.debug("%s: retaining the ideal CCD frame after model trial", self.comp.ccd_id)
-        return ideal_states
-
     def _run_ph_grid(self, protonator: BaseProtonator) -> Optional[BaseProtonator]:
         self._reset_state_tracking()
         protonator.prepare(self)
@@ -860,13 +777,6 @@ class CompoundProcessor:
             self._warn_deviation(code, str(retry))
             self.visual_debug.note(code, str(retry), {})
             return retry.next_protonator
-
-        if (
-            isinstance(protonator, PKassoProtonator)
-            and self.pkasso_scan is not None and self.pkasso_scan[2]
-            and self.template_coord_source == "ccd_ideal"
-        ):
-            states = self._try_model_frame(protonator, states, warnings)
 
         for code, message in warnings.items():
             self._warn_deviation(code, message)

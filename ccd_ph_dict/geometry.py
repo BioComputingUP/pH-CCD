@@ -8,17 +8,11 @@ import re
 from math import isfinite
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-import numpy as np
 from rdkit import Chem, rdBase
-from rdkit.Chem import rdDistGeom, rdForceFieldHelpers, rdMolTransforms
+from rdkit.Chem import rdDistGeom, rdMolTransforms
 from rdkit.Geometry import Point3D
 
-from .constants import (
-    H_CLASH_MMFF_MAX_ITERATIONS,
-    H_H_CLASH_DISTANCE,
-    H_HEAVY_CLASH_RADIUS_FRACTION,
-    METALS,
-)
+from .constants import METALS
 from .models import ConformerPick
 from .utils import normalize_ccd_atom_name
 
@@ -243,82 +237,6 @@ def tetrahedral_coordinate_conflicts(mol: Chem.Mol) -> list[str]:
     ]
 
 
-def repair_hydrogen_clashes(
-    mol: Chem.Mol,
-    *,
-    unplaced_h_indices: Collection[int] = (),
-    fixed_h_indices: Collection[int] = (),
-) -> tuple[Chem.Mol, Optional[str]]:
-    """Return a repaired copy if needed, or the input and any unresolved reason."""
-    atomic_numbers = np.array([atom.GetAtomicNum() for atom in mol.GetAtoms()])
-    hydrogen = atomic_numbers == 1
-    if not hydrogen.any():
-        return mol, None
-
-    positions = mol.GetConformer().GetPositions()
-    usable = np.isfinite(positions).all(axis=1)
-    usable[list(unplaced_h_indices)] = False
-    # Omit bonded and angle partners (1–2 and 1–3 pairs).
-    first, second = np.nonzero(np.triu(
-        (Chem.GetDistanceMatrix(mol) >= 3)
-        & (hydrogen[:, None] | hydrogen[None, :])
-        & (usable[:, None] & usable[None, :]),
-        k=1,
-    ))
-    table = Chem.GetPeriodicTable()
-    radii = np.array([table.GetRvdw(int(z)) for z in atomic_numbers])
-    cutoff = np.where(
-        hydrogen[first] & hydrogen[second],
-        H_H_CLASH_DISTANCE,
-        H_HEAVY_CLASH_RADIUS_FRACTION * (radii[first] + radii[second]),
-    )
-
-    def has_clash(coords: np.ndarray) -> bool:
-        distances = np.linalg.norm(coords[first] - coords[second], axis=1)
-        return bool(np.any(distances < cutoff))
-
-    if not has_clash(positions):
-        return mol, None
-    if not usable.all():
-        return mol, "the conformer has unplaced atoms"
-
-    trial = Chem.Mol(mol)
-    fixed = ~hydrogen
-    fixed[list(fixed_h_indices)] = True
-    try:
-        with rdBase.BlockLogs():
-            Chem.GetSymmSSSR(trial)
-            properties = rdForceFieldHelpers.MMFFGetMoleculeProperties(trial)
-            if properties is None:
-                return mol, "MMFF parameters are unavailable"
-            force_field = rdForceFieldHelpers.MMFFGetMoleculeForceField(
-                trial, properties, ignoreInterfragInteractions=False
-            )
-            if force_field is None:
-                return mol, "MMFF could not build a force field for the conformer"
-            for idx in np.flatnonzero(fixed):
-                force_field.AddFixedPoint(int(idx))
-            force_field.Initialize()
-            status = force_field.Minimize(maxIts=H_CLASH_MMFF_MAX_ITERATIONS)
-    except (RuntimeError, ValueError) as exc:
-        return mol, f"MMFF failed ({type(exc).__name__})"
-
-    if status != 0:
-        return mol, "MMFF did not converge"
-    optimized = trial.GetConformer().GetPositions()
-    if not np.isfinite(optimized).all() or not np.array_equal(positions[fixed], optimized[fixed]):
-        return mol, "MMFF produced invalid coordinates or moved fixed atoms"
-    if has_clash(optimized):
-        return mol, "a short nonbonded contact remains after MMFF"
-
-    # MMFF typing can change aromatic flags on its input. Transfer only coordinates.
-    repaired = Chem.Mol(mol)
-    repaired.GetConformer().SetPositions(optimized)
-    if tetrahedral_coordinate_conflicts(repaired):
-        return mol, "the relaxed coordinates disagree with the state's stereochemistry"
-    return repaired, None
-
-
 # REFERENCE-ATOM SELECTION FOR GEOMETRY MEASUREMENTS
 
 def atom_priority(atom: Chem.Atom) -> Tuple[int, str]:
@@ -360,6 +278,75 @@ def _dihedral_deg(conf: Chem.Conformer, h: int, a: int, b: int, c: int) -> Optio
         if axis.CrossProduct(arm).LengthSq() <= 1e-12 * axis_length_sq * arm.LengthSq():
             return None
     return _measure_finite(rdMolTransforms.GetDihedralDeg, conf, h, a, b, c)
+
+
+def hydrogen_double_bond_references(mol: Chem.Mol):
+    """Yield references for stereogenic double bonds that need an explicit H."""
+    for stereo in Chem.FindPotentialStereo(mol):
+        if stereo.type != Chem.StereoType.Bond_Double:
+            continue
+        bond = mol.GetBondWithIdx(stereo.centeredOn)
+        sides = (stereo.controllingAtoms[:2], stereo.controllingAtoms[2:])
+        refs = [[idx for idx in side if idx < mol.GetNumAtoms()] for side in sides]
+        if not all(refs):
+            continue
+        left, right = (min(side, key=lambda idx: mol.GetAtomWithIdx(idx).GetAtomicNum() == 1) for side in refs)
+        if any(mol.GetAtomWithIdx(idx).GetAtomicNum() == 1 for idx in (left, right)):
+            yield left, bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), right
+
+
+def double_bond_reference_side(conf: Chem.Conformer, refs: tuple[int, int, int, int]) -> Optional[bool]:
+    """Return whether the two references are opposite across the double bond."""
+    angle = _dihedral_deg(conf, *refs)
+    if angle is None or abs(abs(angle) - 90) <= 0.001:
+        return None
+    return abs(angle) > 90
+
+
+def flip_double_bond_hydrogen(mol: Chem.Mol, refs: tuple[int, int, int, int], expected: bool) -> bool:
+    """Try a half-turn of the sole reference H around an unassigned double bond."""
+    left, a, b, right = refs
+    bond = mol.GetBondBetweenAtoms(a, b)
+    if bond.GetStereo() != Chem.BondStereo.STEREONONE:
+        return False
+    hydrogens = [idx for idx in (left, right) if mol.GetAtomWithIdx(idx).GetAtomicNum() == 1]
+    if len(hydrogens) != 1:
+        return False
+    h, = hydrogens
+    parent = mol.GetAtomWithIdx(a if h == left else b)
+    if [atom.GetIdx() for atom in parent.GetNeighbors() if atom.GetAtomicNum() == 1] != [h]:
+        return False
+
+    conf = mol.GetConformer()
+    origin = conf.GetAtomPosition(a)
+    axis = conf.GetAtomPosition(b) - origin
+    position = conf.GetAtomPosition(h)
+    projection = origin + axis * ((position - origin).DotProduct(axis) / axis.LengthSq())
+    conf.SetAtomPosition(h, projection * 2 - position)
+    if double_bond_reference_side(conf, refs) == expected:
+        return True
+    conf.SetAtomPosition(h, position)
+    return False
+
+
+def hydrogen_double_bond_stereo(
+    mol: Chem.Mol, xyz: Mapping[str, Tuple[float, float, float]],
+) -> dict[tuple[str, str, str, str], bool]:
+    """Measure hydrogen-dependent stereo from named atoms in the selected CCD frame."""
+    if not xyz:
+        return {}
+    names = [atom.GetProp("ccd_name") for atom in mol.GetAtoms()]
+    conformer = Chem.Conformer(mol.GetNumAtoms())
+    available = set()
+    for idx, name in enumerate(names):
+        if (point := xyz.get(name)) is not None and all(map(isfinite, point)):
+            conformer.SetAtomPosition(idx, Point3D(*point))
+            available.add(idx)
+    stereo = {}
+    for refs in hydrogen_double_bond_references(mol):
+        if available.issuperset(refs) and (side := double_bond_reference_side(conformer, refs)) is not None:
+            stereo[tuple(names[idx] for idx in refs)] = side
+    return stereo
 
 
 def blank_h_geometry_entry(h_name: str, name_source: str) -> dict:

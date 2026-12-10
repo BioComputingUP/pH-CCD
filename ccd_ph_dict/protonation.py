@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import Callable, Dict, Iterator, Mapping, Optional, Set, Tuple
+from contextlib import contextmanager
+from threading import Lock, get_ident
+from typing import Callable, Dict, Generator, Iterator, Mapping, Optional, Set, Tuple
 
 from rdkit import Chem
 from rdkit.Chem.rdchem import BondType
@@ -501,16 +503,109 @@ class _PKassoWarnings(logging.Handler):
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        # Report any resulting embedding or reconstruction failure separately.
+        if (
+            record.levelno == logging.WARNING
+            and record.msg == "Removed incompatible atom stereochemistry at atom map indices %s."
+        ):
+            return
         self.messages.append(record.getMessage())
+
+
+_PKASSO_EMBEDDING_LOCK = Lock()
+PKASSO_TOP_FRACTION = 1.0 - 1e-12
+
+
+@contextmanager
+def _cache_pkasso_embedding(cache: dict[bytes, bool]) -> Generator[None, None, None]:
+    """Reuse fixed-seed embedding checks during one pH materialization."""
+    from pkasso import main as pkasso_main
+
+    # pKasso exposes no cache hook. Restore its private validator before yielding
+    # a scan result, and serialize access if two project scans share a process.
+    with _PKASSO_EMBEDDING_LOCK:
+        check_embedding = getattr(pkasso_main, "_can_embed_with_stereochemistry", None)
+        if check_embedding is None:
+            yield
+            return
+
+        scan_thread = get_ident()
+
+        def cached_check(mol: Chem.Mol) -> bool:
+            if get_ident() != scan_thread:
+                return check_embedding(mol)
+            key = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
+            if key not in cache:
+                cache[key] = check_embedding(mol)
+            return cache[key]
+
+        pkasso_main._can_embed_with_stereochemistry = cached_check
+        try:
+            yield
+        finally:
+            pkasso_main._can_embed_with_stereochemistry = check_embedding
+
+
+def select_pkasso_state(
+    smiles: tuple[str, ...], mols: tuple[Chem.Mol, ...],
+) -> tuple[str, Chem.Mol, float, list[str]]:
+    """Choose the canonical isomeric SMILES that sorts first within the top population band."""
+    candidates = []
+    for form, molecule in zip(smiles, mols, strict=True):
+        # pKasso stores the population before renormalizing the exported set.
+        population = float(molecule.GetProp("Probability"))
+        if not 0.0 < population <= 1.0 + 1e-12:
+            raise ValueError(f"invalid microstate population: {population}")
+        candidates.append((population, form, molecule))
+    if not candidates:
+        raise ValueError("pKasso returned no predicted states")
+    minimum = max(value for value, _, _ in candidates) * PKASSO_TOP_FRACTION
+    tied = [state for state in candidates if state[0] >= minimum]
+    population, chosen, molecule = min(tied, key=lambda state: (state[1], -state[0]))
+    alternatives = sorted({form for _, form, _ in tied if form != chosen})
+    return chosen, molecule, population, alternatives
+
+
+def pkasso_scan_reader(
+    mol: Chem.Mol, ph_grid: list[float], *, cutoff_export: float = PKASSO_TOP_FRACTION, **options,
+):
+    """Materialize pH states, retrying an expanded export failure at the exact maximum."""
+    from pkasso import scan_pH
+
+    # Keep accepting older validator configs that set the cutoff to exactly 1.
+    if PKASSO_TOP_FRACTION < cutoff_export <= 1.0:
+        cutoff_export = PKASSO_TOP_FRACTION
+    scan = scan_pH(mol, pHs=ph_grid, cutoff_export=cutoff_export, **options)
+    strict_scan = None
+
+    def molecule_at(ph: float):
+        nonlocal strict_scan
+        try:
+            return scan.molecule_at(ph)
+        except (ValueError, RuntimeError) as exc:
+            distribution = scan.microstate_distributions.get(ph)
+            if distribution is None:
+                raise
+            frequencies = distribution.state_freqs
+            peak = max(frequencies)
+            minimum = peak * cutoff_export
+            if not any(minimum <= value < peak for value in frequencies):
+                raise
+            if strict_scan is None:
+                strict_scan = scan_pH(mol, pHs=ph_grid, cutoff_export=1.0, **options)
+            result = strict_scan.molecule_at(ph)
+            logging.getLogger("pkasso").warning(
+                "pH %.1f: used the exact-maximum export after the wider export failed: %s", ph, exc,
+            )
+            return result
+
+    return molecule_at
 
 
 def scan_with_pkasso(
     mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None]
 ) -> Iterator[tuple[float, str, Chem.Mol]]:
-    """Yield the predominant state for each pH using one MolGpKa scan."""
-    # Import in the processing process so PyTorch stays out of the parent pool.
-    from pkasso import scan_pH
-
+    """Yield the predominant state for each pH using MolGpKa."""
     library_logger = logging.getLogger("pkasso")
     handler = _PKassoWarnings()
     level = library_logger.level
@@ -519,11 +614,10 @@ def scan_with_pkasso(
     library_logger.propagate = False
     library_logger.addHandler(handler)
     try:
-        scan = scan_pH(
+        molecule_at = pkasso_scan_reader(
             mol,
-            pHs=ph_grid,
+            ph_grid,
             model={"molgpka": {}},
-            cutoff_export=1.0,
             strip_fragments=False,
             tautomer_search=False,
             nthreads=1,
@@ -531,18 +625,13 @@ def scan_with_pkasso(
         # pKasso 0.6.5 signals the site-limit fallback only through its logger.
         if any("Returning processed input molecule." in message for message in handler.messages):
             raise PKassoPredictionError("pKasso exceeded its protonation-site limit")
+        embedding_cache: dict[bytes, bool] = {}
         for ph in ph_grid:
             try:
-                result = scan.molecule_at(float(ph))
-                # The cutoff includes exact ties. The installed API sorts by
-                # descending population and we retain only the first entry.
-                predicted = result.mols[0]
-                # The molecule property stores the population before export
-                # renormalization. Allow rounding when pKasso merges states.
-                population = float(predicted.GetProp("Probability"))
-                if not 0.0 < population <= 1.0 + 1e-12:
-                    raise ValueError(f"invalid microstate population: {population}")
-                yield ph, result.smiles[0], predicted
+                with _cache_pkasso_embedding(embedding_cache):
+                    result = molecule_at(float(ph))
+                smiles, predicted, _, _ = select_pkasso_state(result.smiles, result.mols)
+                yield ph, smiles, predicted
             except Exception as exc:
                 warn(f"pH {ph:.1f}: {type(exc).__name__}: {exc}")
     finally:

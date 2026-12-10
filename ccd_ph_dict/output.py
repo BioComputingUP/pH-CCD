@@ -15,7 +15,9 @@ from .constants import DeviationCode, ProtonationSource
 from .geometry import (
     assign_h_names_ccd_style,
     build_rdkit_geometry_entries,
-    repair_hydrogen_clashes,
+    double_bond_reference_side,
+    flip_double_bond_hydrogen,
+    hydrogen_double_bond_references,
     restore_origin_hydrogen_positions,
 )
 from .hbond import compute_atom_formal_charges, compute_charge_summary_from_ccd
@@ -316,24 +318,33 @@ def _build_one_state_record(
     unplaced_h_indices = restore_origin_hydrogen_positions(molH, hidx_to_name, ccd_atom_xyz)
     if unplaced_h_indices:
         processor.omitted_h_counts[final_state_id] = len(unplaced_h_indices)
-    repaired, clash_reason = repair_hydrogen_clashes(
-        molH,
-        unplaced_h_indices=unplaced_h_indices,
-        fixed_h_indices=[atom.GetIdx() for atom in state_mol.GetAtoms() if atom.GetAtomicNum() == 1],
-    )
-    clash_info = {}
-    if repaired is not molH:
-        molH = repaired
-        hidx_to_name = assign_h_names_ccd_style(
-            molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids, ccd_atom_xyz=ccd_atom_xyz
-        )
-        clash_info["hydrogen_clash_status"] = "repaired"
-    elif clash_reason is not None:
-        clash_info = {"hydrogen_clash_status": "unresolved", "hydrogen_clash_reason": clash_reason}
-        processor._warn_deviation(
-            DeviationCode.UNRESOLVED_H_CLASH,
-            f"Hydrogen clash in {smiles}: {clash_reason}",
-        )
+    if processor.hydrogen_bond_stereo:
+        names = {atom.GetIdx(): atom.GetProp("ccd_name") for atom in molH.GetAtoms()
+                 if atom.GetAtomicNum() != 1}
+        names.update({idx: name for idx, (name, _) in hidx_to_name.items()})
+        placed = {name: idx for idx, name in names.items() if idx not in unplaced_h_indices}
+        applicable = {frozenset((names[a], names[b])) for _, a, b, _ in hydrogen_double_bond_references(molH)}
+        for refs, expected in processor.hydrogen_bond_stereo.items():
+            if frozenset(refs[1:3]) not in applicable:
+                continue
+            observed = None
+            if all(name in placed for name in refs):
+                indices = tuple(placed[name] for name in refs)
+                observed = double_bond_reference_side(molH.GetConformer(), indices)
+                if observed is not None and observed != expected and flip_double_bond_hydrogen(molH, indices, expected):
+                    observed = expected
+                    processor.logger.debug("%s: Corrected hydrogen placement at %s in state %s",
+                                           processor.comp.ccd_id, "–".join(refs[1:3]), final_state_id)
+            site = "–".join(refs[1:3])
+            if observed is None:
+                processor._warn_deviation(DeviationCode.CCD_STEREO_UNRESOLVED,
+                                          f"Could not verify hydrogen-dependent stereo at {site} in state {final_state_id}")
+            elif observed != expected:
+                processor._warn_deviation(DeviationCode.CCD_STEREO_UNRESOLVED,
+                                          f"Hydrogen-dependent stereo at {site} disagrees with CCD geometry in state {final_state_id}")
+            else:
+                processor.logger.debug("%s: Verified hydrogen-dependent stereo at %s in state %s",
+                                       processor.comp.ccd_id, site, final_state_id)
     all_h_entries = build_rdkit_geometry_entries(
         molH, hidx_to_name, unplaced_h_indices=unplaced_h_indices
     )
@@ -346,7 +357,6 @@ def _build_one_state_record(
             "smiles_canonical": smiles,
             "protonation_source": protonation_source,
             "conformer_method": pick.method,
-            **clash_info,
         },
         name_overrides={idx: name for idx, (name, _) in hidx_to_name.items()},
         unplaced_atom_indices=unplaced_h_indices,
@@ -356,7 +366,6 @@ def _build_one_state_record(
         "embed_method": pick.method,
         "seed": pick.seed,
         "nconf": 1,
-        **clash_info,
     }
 
     ph_aware = state_mol.HasProp("_ph_aware") and state_mol.GetProp("_ph_aware") == "true"

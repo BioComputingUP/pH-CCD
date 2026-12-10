@@ -21,7 +21,6 @@ class DeviationCode:
     OPENBABEL_HBOND_RDKIT_FALLBACK = "openbabel_hbond_rdkit_fallback"
     PH_GAP_STATE_PROPAGATION = "ph_gap_state_propagation"
     PARTIAL_H_GEOMETRY = "partial_h_geometry"
-    UNRESOLVED_H_CLASH = "unresolved_h_clash"
     RDKIT_ETKDG_GEOMETRY_FALLBACK = "rdkit_etkdg_geometry_fallback"
     RDKIT_ETKDG_TEMPLATE_FAILED = "rdkit_etkdg_template_failed"
     SANITIZE_FAILED_FIXED_CCD_FALLBACK = "sanitize_failed_fixed_ccd_fallback"
@@ -44,12 +43,6 @@ class ProtonationSource:
 DEFAULT_ETKDG_SEED = 2026
 PH_MIN_FIXED = 0.0
 PH_MAX_FIXED = 14.0
-
-# Short nonbonded contacts involving a hydrogen, in the generated CCD frame.
-H_H_CLASH_DISTANCE = 1.4  # Å
-H_HEAVY_CLASH_RADIUS_FRACTION = 0.58
-H_CLASH_MMFF_MAX_ITERATIONS = 300
-
 
 # METALS / METALLOIDS (collected form atom symbols present in CCD, then classified)
 

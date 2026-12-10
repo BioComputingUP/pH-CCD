@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import combinations
 from math import isfinite
 
@@ -13,6 +14,11 @@ from .models import CCDCompound
 
 _MAX_MAPPING_MATCHES = 4096
 _TETRAHEDRAL_TAGS = (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+_NON_TETRAHEDRAL_TAGS = {
+    Chem.ChiralType.CHI_SQUAREPLANAR,
+    Chem.ChiralType.CHI_TRIGONALBIPYRAMIDAL,
+    Chem.ChiralType.CHI_OCTAHEDRAL,
+}
 _DOUBLE_BOND_TRANS = {
     Chem.BondStereo.STEREOE: True,
     Chem.BondStereo.STEREOTRANS: True,
@@ -43,7 +49,7 @@ def _dihedral_stereo_conflicts(
 def apply_ccd_double_bond_stereo(
     template: Chem.Mol, comp: CCDCompound
 ) -> dict[tuple[str, str], str]:
-    """Seed compatible E/Z tags and report why any candidate was skipped."""
+    """Fill unassigned E/Z tags when the declaration agrees with the coordinates."""
     declarations = {
         frozenset((bond.atom_id_1, bond.atom_id_2)): bond.stereo_config
         for bond in comp.bonds if bond.stereo_config in {"E", "Z"}
@@ -57,6 +63,8 @@ def apply_ccd_double_bond_stereo(
         if stereo.type != Chem.StereoType.Bond_Double:
             continue
         bond = template.GetBondWithIdx(stereo.centeredOn)
+        if bond.GetStereo() in _DOUBLE_BOND_TRANS:
+            continue
         names = (bond.GetBeginAtom().GetProp("ccd_name"), bond.GetEndAtom().GetProp("ccd_name"))
         declared = declarations.get(frozenset(names))
         if declared is None:
@@ -177,10 +185,63 @@ def _assigned_chemistry(
     return atoms, bonds
 
 
+def _named_mapping(template: Chem.Mol, predicted: Chem.Mol, atom_order: tuple[int, ...]) -> Chem.Mol:
+    mapped = Chem.RenumberAtoms(predicted, atom_order)
+    # pKasso's export has a 2D depiction. Geometry comes from the CCD template.
+    mapped.RemoveAllConformers()
+    for source, target in zip(template.GetAtoms(), mapped.GetAtoms()):
+        if source.HasProp("ccd_name"):
+            target.SetProp("ccd_name", source.GetProp("ccd_name"))
+        monomer_info = source.GetMonomerInfo()
+        if monomer_info is not None:
+            target.SetMonomerInfo(monomer_info)
+    return mapped
+
+
+def _coordination_arrangement(atom: Chem.Atom) -> tuple[Chem.ChiralType, int] | None:
+    tag = atom.GetChiralTag()
+    if tag in _NON_TETRAHEDRAL_TAGS and atom.HasProp("_chiralPermutation"):
+        permutation = atom.GetIntProp("_chiralPermutation")
+        if permutation:
+            return tag, permutation
+    return None
+
+
+def _coordination_score(
+    mapped: Chem.Mol, with_coordinates: Callable[[Chem.Mol], Chem.Mol | None],
+) -> tuple[int, int]:
+    specified = [
+        (atom.GetIdx(), arrangement)
+        for atom in mapped.GetAtoms()
+        if (arrangement := _coordination_arrangement(atom)) is not None
+    ]
+    seeded = with_coordinates(mapped)
+    if seeded is None:
+        return 0, len(specified)
+    Chem.RemoveStereochemistry(seeded)
+    Chem.AssignStereochemistryFrom3D(seeded)
+    conflicts = unverified = 0
+    # Stereo permutations are comparable here because both molecules have
+    # the same atom and neighbor order.
+    for idx, expected in specified:
+        observed = _coordination_arrangement(seeded.GetAtomWithIdx(idx))
+        if observed is None:
+            unverified += 1
+        elif observed != expected:
+            conflicts += 1
+    return conflicts, unverified
+
+
 def map_to_ccd_template(
-    predicted: Chem.Mol, template: Chem.Mol
+    predicted: Chem.Mol,
+    template: Chem.Mol,
+    *,
+    with_coordinates: Callable[[Chem.Mol], Chem.Mol | None] | None = None,
 ) -> tuple[Chem.Mol, bool, bool]:
-    """Map heavy atoms to CCD order, keeping any supported explicit H atoms."""
+    """Map heavy atoms to CCD order, keeping any supported explicit H atoms.
+
+    The coordinate builder uses CCD names to place candidates, including their retained hydrogens.
+    """
     retained_h = [atom for atom in predicted.GetAtoms() if atom.GetAtomicNum() == 1]
     for atom in retained_h:
         if atom.GetIsotope() or atom.GetFormalCharge() or atom.GetDegree() != 1:
@@ -188,11 +249,7 @@ def map_to_ccd_template(
         parent = atom.GetNeighbors()[0]
         if (
             parent.GetAtomicNum() not in (15, 16)
-            or parent.GetChiralTag() not in (
-                Chem.ChiralType.CHI_SQUAREPLANAR,
-                Chem.ChiralType.CHI_TRIGONALBIPYRAMIDAL,
-                Chem.ChiralType.CHI_OCTAHEDRAL,
-            )
+            or parent.GetChiralTag() not in _NON_TETRAHEDRAL_TAGS
         ):
             raise ValueError("Unsupported explicit hydrogen in pKasso state")
 
@@ -218,14 +275,24 @@ def map_to_ccd_template(
     params.adjustDegree = False
     query = Chem.AdjustQueryProperties(query, params)
     max_matches = _MAX_MAPPING_MATCHES
-    matches = predicted.GetSubstructMatches(query, uniquify=False, maxMatches=max_matches)
+    matches: tuple[tuple[int, ...], ...] = predicted.GetSubstructMatches(
+        query, uniquify=False, maxMatches=max_matches
+    )
     if not matches:
         raise ValueError("pKasso changed heavy-atom identity or connectivity")
+
+    search_limit_reached = False
+    if len(matches) == max_matches:
+        max_matches *= 2
+        # One extra match tells us whether the larger search really was cut short.
+        matches = predicted.GetSubstructMatches(query, uniquify=False, maxMatches=max_matches + 1)
+        search_limit_reached = len(matches) > max_matches
+        matches = matches[:max_matches]
 
     conformer = template.GetConformer() if template.GetNumConformers() else None
     if conformer is not None and not conformer.Is3D():
         conformer = None
-    if len(matches) == max_matches and not any(
+    if search_limit_reached and not any(
         _mapping_score(template, predicted, match, conformer)[0] == 0 for match in matches
     ):
         # Symmetric branches can fill the cap before a stereo-compatible match.
@@ -254,13 +321,27 @@ def map_to_ccd_template(
     # the prediction. Use indices only when the predicted atoms are equivalent.
     ranks = Chem.CanonicalRankAtoms(predicted, breakTies=False)
     best_score = None
-    best_match = ()
+    best_match: tuple[int, ...] = matches[0]
     best_chemistry = None
     ambiguous = False
+    retained_indices = tuple(atom.GetIdx() for atom in retained_h)
+    coordination_coordinates = (
+        with_coordinates
+        if with_coordinates is not None and conformer is not None and any(
+            _coordination_arrangement(atom) is not None for atom in predicted.GetAtoms()
+        )
+        else None
+    )
     for match in matches:
-        score = _mapping_score(template, predicted, match, conformer)
+        conflicts, chemistry_changes, bond_changes = _mapping_score(template, predicted, match, conformer)
+        unverified = 0
+        if coordination_coordinates is not None and not conflicts:
+            candidate = _named_mapping(template, predicted, match + retained_indices)
+            conflicts, unverified = _coordination_score(candidate, coordination_coordinates)
+        score = conflicts, unverified, chemistry_changes, bond_changes
         if best_score is None or score < best_score:
-            best_score, best_match = score, match
+            best_score = score
+            best_match = match
             best_chemistry = None
             ambiguous = False
         elif score == best_score:
@@ -272,6 +353,8 @@ def map_to_ccd_template(
             best_key = tuple(ranks[idx] for idx in best_match), best_match
             if match_key < best_key:
                 best_match = match
+    if best_score is None:
+        raise ValueError("pKasso changed heavy-atom identity or connectivity")
     if best_score[0]:
         raise CCDStereoMappingError("pKasso stereochemistry conflicts with CCD atom mapping")
 
@@ -291,26 +374,5 @@ def map_to_ccd_template(
         ):
             raise ValueError("Retained hydrogen site differs from the CCD template")
 
-    atom_order = best_match + tuple(atom.GetIdx() for atom in retained_h)
-    mapped = Chem.RenumberAtoms(predicted, atom_order)
-    # pKasso's export has a 2D depiction. Geometry comes from the CCD template.
-    mapped.RemoveAllConformers()
-    for source, target in zip(template.GetAtoms(), mapped.GetAtoms()):
-        for name, value in source.GetPropsAsDict(autoConvertStrings=False).items():
-            if name == "molAtomMapNumber":
-                continue
-            if isinstance(value, bool):
-                target.SetBoolProp(name, value)
-            elif isinstance(value, int):
-                if value < 2**31:
-                    target.SetIntProp(name, value)
-                else:
-                    target.SetUnsignedProp(name, value)
-            elif isinstance(value, float):
-                target.SetDoubleProp(name, value)
-            elif isinstance(value, str):
-                target.SetProp(name, value)
-        monomer_info = source.GetMonomerInfo()
-        if monomer_info is not None:
-            target.SetMonomerInfo(monomer_info)
-    return mapped, ambiguous, len(matches) == max_matches
+    mapped = _named_mapping(template, predicted, best_match + retained_indices)
+    return mapped, ambiguous, search_limit_reached

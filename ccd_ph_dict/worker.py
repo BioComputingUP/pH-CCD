@@ -187,13 +187,23 @@ def _count_incomplete_h_geometry_entries(
                 partial_count += 1
                 continue
             emitted_count += 1
+            angle = h_entry.get("bond_angle_deg")
+            dihedral = h_entry.get("dihedral_deg")
+            dihedral_ref = h_entry.get("dihedral_ref_atom")
+            # At the database's four-decimal angle precision, 0° and 180° need no dihedral.
+            linear = (
+                angle is not None
+                and 0 <= angle <= 180
+                and round(angle, 4) in (0, 180)
+                and dihedral is None
+                and dihedral_ref is None
+            )
             if (
                 h_entry.get("bonded_atom") is None
                 or h_entry.get("bond_length") is None
                 or h_entry.get("angle_ref_atom") is None
-                or h_entry.get("bond_angle_deg") is None
-                or h_entry.get("dihedral_ref_atom") is None
-                or h_entry.get("dihedral_deg") is None
+                or angle is None
+                or (not linear and (dihedral is None or dihedral_ref is None))
             ):
                 partial_count += 1
         omitted_count = omitted_h_counts.get(str(state.get("state_id")), 0)

@@ -4,6 +4,7 @@ import argparse
 import logging
 import multiprocessing
 import os
+import signal
 import sys
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -63,7 +64,6 @@ _WARNING_LABELS = {
     DeviationCode.PKASSO_RECONSTRUCTION_FAILED: "pKasso state reconstruction failed",
     DeviationCode.PKASSO_ATOM_MAPPING_SEARCH_LIMIT: "CCD atom mapping search limit reached",
     DeviationCode.PARTIAL_H_GEOMETRY: "partial hydrogen geometry fields",
-    DeviationCode.UNRESOLVED_H_CLASH: "unresolved hydrogen clashes",
     DeviationCode.PH_GAP_STATE_PROPAGATION: "pH gaps filled by nearest-neighbor propagation",
     DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED: "failed RDKit ETKDG geometry-template generation",
 }
@@ -210,8 +210,13 @@ def _log_compound_summary_report(
 
     logger.info("Warnings (%d compounds):", warning_total)
     if warning_by_code:
+        pkasso_failed_ids = set(warning_by_code.get(DeviationCode.PKASSO_PREDICTION_FAILED, ()))
         for code in sorted(warning_by_code, key=lambda item: _WARNING_LABELS.get(item, item)):
             ids = warning_by_code[code]
+            if code == DeviationCode.PKASSO_PREDICTION_WARNING:
+                ids = [cid for cid in ids if cid not in pkasso_failed_ids]
+                if not ids:
+                    continue
             logger.info(
                 "- Compounds with %s (%d): %s",
                 _WARNING_LABELS.get(code, code),
@@ -236,6 +241,11 @@ def _check_pkasso_backend(
     except Exception as exc:
         logger.error("pKasso startup check failed (%s): %s", type(exc).__name__, exc)
         sys.exit(2)
+
+
+def _initialize_worker() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    configure_rdkit_logging()
 
 
 def _process_parallel(
@@ -478,18 +488,29 @@ def main() -> None:
             with ProcessPoolExecutor(
                 max_workers=args.jobs,
                 mp_context=worker_context,
-                initializer=configure_rdkit_logging,
+                initializer=_initialize_worker,
             ) as executor:
-                if need_pkasso:
-                    _check_pkasso_backend(logger, executor)
-                results_iter = _process_parallel(tasks, args.jobs, executor)
-                if tqdm is not None and total > 0:
-                    results_iter = tqdm(results_iter, total=total, desc="CCD", unit="cmp",
-                                        dynamic_ncols=True, smoothing=0.1)
-                for res in results_iter:
-                    collect_result(res)
+                try:
+                    if need_pkasso:
+                        _check_pkasso_backend(logger, executor)
+                    results_iter = _process_parallel(tasks, args.jobs, executor)
                     if tqdm is not None and total > 0:
-                        results_iter.set_postfix(ok=n_ok, skip=n_skip, err=n_err, refresh=False)  # type: ignore[union-attr]
+                        results_iter = tqdm(results_iter, total=total, desc="CCD", unit="cmp",
+                                            dynamic_ncols=True, smoothing=0.1)
+                    for res in results_iter:
+                        collect_result(res)
+                        if tqdm is not None and total > 0:
+                            results_iter.set_postfix(ok=n_ok, skip=n_skip, err=n_err, refresh=False)  # type: ignore[union-attr]
+                except KeyboardInterrupt:
+                    # Python 3.12 has no public API to kill executor workers.
+                    for worker in list(executor._processes.values()):
+                        worker.kill()
+                    logger.warning(
+                        "Generation interrupted (%d/%d results received). Do not convert this output directory.",
+                        n_ok + n_skip + n_err,
+                        total,
+                    )
+                    raise SystemExit(130) from None
         except BrokenProcessPool as exc:
             logger.error(
                 "A worker process exited abruptly. Generation is incomplete (%d/%d results received). "
