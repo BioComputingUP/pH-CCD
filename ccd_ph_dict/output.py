@@ -289,7 +289,7 @@ def _build_one_state_record(
 ) -> dict:
     state_mol = processor.state_cache[state_id]
     smiles = processor.state_smiles[state_id]
-    pick = processor._ensure_conformer(state_id)
+    pick = processor.pick_cache.get(state_id)
     final_state_id = processor._visual_debug_final_state_id_by_state_id.get(
         state_id, state_id
     )
@@ -364,9 +364,12 @@ def _build_one_state_record(
     )
     conformer_info = {
         "embed_method": pick.method,
+        "coordinate_source": processor.template_coord_source,
         "seed": pick.seed,
         "nconf": 1,
     }
+    if unplaced_h_indices:
+        conformer_info["unplaced_hydrogens"] = sorted(hidx_to_name[idx][0] for idx in unplaced_h_indices)
 
     ph_aware = state_mol.HasProp("_ph_aware") and state_mol.GetProp("_ph_aware") == "true"
     export_smiles = smiles

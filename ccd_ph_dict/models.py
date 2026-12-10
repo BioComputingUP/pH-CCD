@@ -41,7 +41,6 @@ class CCDCompound:
     ccd_id: str
     atoms: Dict[str, CCDAtom] # keyed by CCD atom name
     bonds: List[CCDBond]
-    canonical_smiles: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.ccd_id = str(self.ccd_id or "").strip().upper()

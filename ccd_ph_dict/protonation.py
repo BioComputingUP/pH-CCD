@@ -11,10 +11,13 @@ from __future__ import annotations
 import dataclasses
 import logging
 from contextlib import contextmanager
+from math import ceil
 from threading import Lock, get_ident
+from time import monotonic
 from typing import Callable, Dict, Generator, Iterator, Mapping, Optional, Set, Tuple
 
-from rdkit import Chem
+from rdkit import Chem, rdBase
+from rdkit.Chem import rdDistGeom
 from rdkit.Chem.rdchem import BondType
 
 from .constants import (
@@ -497,6 +500,10 @@ class PKassoPredictionError(RuntimeError):
     """pKasso signalled that it returned its input instead of a prediction."""
 
 
+class PKassoScanTimeout(TimeoutError):
+    """The compound exhausted its pKasso scan budget."""
+
+
 class _PKassoWarnings(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)
@@ -513,12 +520,40 @@ class _PKassoWarnings(logging.Handler):
 
 
 _PKASSO_EMBEDDING_LOCK = Lock()
+_PKASSO_SCAN_TIMEOUT_SECONDS = 60
 PKASSO_TOP_FRACTION = 1.0 - 1e-12
 
 
+def _pkasso_seconds_remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise PKassoScanTimeout
+    return remaining
+
+
+def _can_embed_within_pkasso_budget(mol: Chem.Mol, deadline: float) -> bool:
+    mol_h = Chem.AddHs(Chem.Mol(mol))
+    # RDKit embeds fragments separately. Refresh the shared budget for each one.
+    for fragment in Chem.GetMolFrags(mol_h, asMols=True, sanitizeFrags=False):
+        params = rdDistGeom.ETKDGv3()
+        params.randomSeed = 1
+        params.useRandomCoords = True
+        params.timeout = ceil(_pkasso_seconds_remaining(deadline))
+        params.trackFailures = True
+        with rdBase.BlockLogs():
+            result = rdDistGeom.EmbedMolecule(fragment, params)
+        if params.GetFailureCounts()[int(rdDistGeom.EmbedFailureCauses.EXCEEDED_TIMEOUT)]:
+            raise PKassoScanTimeout
+        if result != 0:
+            return False
+    return True
+
+
 @contextmanager
-def _cache_pkasso_embedding(cache: dict[bytes, bool]) -> Generator[None, None, None]:
-    """Reuse fixed-seed embedding checks during one pH materialization."""
+def _cache_pkasso_embedding(
+    cache: dict[bytes, bool], deadline: float,
+) -> Generator[None, None, None]:
+    """Reuse fixed-seed embedding checks within the shared scan budget."""
     from pkasso import main as pkasso_main
 
     # pKasso exposes no cache hook. Restore its private validator before yielding
@@ -536,7 +571,7 @@ def _cache_pkasso_embedding(cache: dict[bytes, bool]) -> Generator[None, None, N
                 return check_embedding(mol)
             key = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
             if key not in cache:
-                cache[key] = check_embedding(mol)
+                cache[key] = _can_embed_within_pkasso_budget(mol, deadline)
             return cache[key]
 
         pkasso_main._can_embed_with_stereochemistry = cached_check
@@ -614,6 +649,7 @@ def scan_with_pkasso(
     library_logger.propagate = False
     library_logger.addHandler(handler)
     try:
+        deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
         molecule_at = pkasso_scan_reader(
             mol,
             ph_grid,
@@ -628,10 +664,16 @@ def scan_with_pkasso(
         embedding_cache: dict[bytes, bool] = {}
         for ph in ph_grid:
             try:
-                with _cache_pkasso_embedding(embedding_cache):
+                _pkasso_seconds_remaining(deadline)
+                with _cache_pkasso_embedding(embedding_cache, deadline):
                     result = molecule_at(float(ph))
+                _pkasso_seconds_remaining(deadline)
                 smiles, predicted, _, _ = select_pkasso_state(result.smiles, result.mols)
                 yield ph, smiles, predicted
+            except PKassoScanTimeout as exc:
+                raise PKassoScanTimeout(
+                    f"pKasso reached its {_PKASSO_SCAN_TIMEOUT_SECONDS}-second scan limit at pH {ph:.1f}"
+                ) from exc
             except Exception as exc:
                 warn(f"pH {ph:.1f}: {type(exc).__name__}: {exc}")
     finally:

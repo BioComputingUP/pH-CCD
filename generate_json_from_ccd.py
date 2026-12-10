@@ -61,6 +61,7 @@ _WARNING_LABELS = {
     DeviationCode.CCD_STEREO_UNRESOLVED: "unresolved CCD stereochemistry",
     DeviationCode.PKASSO_PREDICTION_FAILED: "pKasso prediction failed",
     DeviationCode.PKASSO_PREDICTION_WARNING: "pKasso prediction warning",
+    DeviationCode.PKASSO_SCAN_TIMEOUT: "pKasso scan timed out",
     DeviationCode.PKASSO_RECONSTRUCTION_FAILED: "pKasso state reconstruction failed",
     DeviationCode.PKASSO_ATOM_MAPPING_SEARCH_LIMIT: "CCD atom mapping search limit reached",
     DeviationCode.PARTIAL_H_GEOMETRY: "partial hydrogen geometry fields",

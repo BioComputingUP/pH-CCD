@@ -14,6 +14,7 @@ class DeviationCode:
     CCD_STEREO_UNRESOLVED = "ccd_stereo_unresolved"
     PKASSO_PREDICTION_FAILED = "pkasso_prediction_failed"
     PKASSO_PREDICTION_WARNING = "pkasso_prediction_warning"
+    PKASSO_SCAN_TIMEOUT = "pkasso_scan_timeout"
     PKASSO_RECONSTRUCTION_FAILED = "pkasso_reconstruction_failed"
     PKASSO_ATOM_MAPPING_AMBIGUITY = "pkasso_atom_mapping_ambiguity"
     PKASSO_ATOM_MAPPING_SEARCH_LIMIT = "pkasso_atom_mapping_search_limit"

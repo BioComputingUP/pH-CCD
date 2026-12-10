@@ -193,14 +193,7 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
         if empty_bond_reason:
             logger.debug("%s: including component with %s", ccd_up, empty_bond_reason)
 
-        canonical_smiles = tuple(dict.fromkeys(
-            strip_wrapping_quotes(row[1])
-            for row in block.find("_pdbx_chem_comp_descriptor.", ["type", "descriptor"])
-            if strip_wrapping_quotes(row[0]) == "SMILES_CANONICAL"
-        ))
-        compounds[ccd_up] = CCDCompound(
-            ccd_id=ccd_up, atoms=atoms, bonds=bonds, canonical_smiles=canonical_smiles,
-        )
+        compounds[ccd_up] = CCDCompound(ccd_id=ccd_up, atoms=atoms, bonds=bonds)
 
     logger.info("CCD blocks parsed: %d", len(compounds))
     return compounds

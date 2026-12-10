@@ -21,7 +21,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-from math import dist
+from math import dist, isfinite
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rdkit import Chem
@@ -53,6 +53,7 @@ from .protonation import (
     scan_with_pkasso,
     NucleobaseProtonationOverlay,
     NucleotideProtonationBuilder,
+    PKassoScanTimeout,
 )
 from .routing import BiopolymerPkaKind, ProcessingRecoveryKind, ProcessingRoute, ProcessingRouteKind
 from .visual_debug import VisualDebugSession
@@ -221,10 +222,10 @@ class PKassoProtonator(BaseProtonator):
     ) -> tuple[dict[float, ProtonatedState], dict[str, str]]:
         states: dict[float, ProtonatedState] = {}
         warnings: dict[str, str] = {}
-        template = processor._with_template_coordinates(processor.ccd_template_noH)
+        template = processor._with_template_coordinates(processor.pkasso_input_template)
         if template is None:
             warnings[DeviationCode.PKASSO_RECONSTRUCTION_FAILED] = (
-                "No complete CCD coordinate template is available"
+                "No usable coordinate template is available"
             )
             return states, warnings
 
@@ -234,14 +235,16 @@ class PKassoProtonator(BaseProtonator):
             warnings.setdefault(DeviationCode.PKASSO_PREDICTION_WARNING, message)
 
         try:
-            Chem.AssignStereochemistryFrom3D(template)
-            skipped = apply_ccd_double_bond_stereo(template, processor.comp)
-            ccd_xyz = {
-                "ccd_ideal": processor.ccd_ideal_atom_xyz,
-                "ccd_model": processor.ccd_model_atom_xyz,
-            }.get(processor.template_coord_source, {})
-            processor.hydrogen_bond_stereo = hydrogen_double_bond_stereo(processor.mol_ccd, ccd_xyz)
-            unresolved = processor._unassigned_ccd_stereo(template, skipped)
+            unresolved = {}
+            if processor.template_coord_source != "rdkit_etkdg":
+                Chem.AssignStereochemistryFrom3D(template)
+                skipped = apply_ccd_double_bond_stereo(template, processor.comp)
+                ccd_xyz = {
+                    "ccd_ideal": processor.ccd_ideal_atom_xyz,
+                    "ccd_model": processor.ccd_model_atom_xyz,
+                }[processor.template_coord_source]
+                processor.hydrogen_bond_stereo = hydrogen_double_bond_stereo(processor.mol_ccd, ccd_xyz)
+                unresolved = processor._unassigned_ccd_stereo(template, skipped)
             if unresolved:
                 warnings[DeviationCode.CCD_STEREO_UNRESOLVED] = (
                     "Could not assign template stereo at "
@@ -267,6 +270,8 @@ class PKassoProtonator(BaseProtonator):
                 state = mapped_states[smiles]
                 if state is not None:
                     states[pH] = state
+        except PKassoScanTimeout as exc:
+            warnings[DeviationCode.PKASSO_SCAN_TIMEOUT] = str(exc)
         except Exception as exc:
             states.clear()
             warnings[DeviationCode.PKASSO_PREDICTION_FAILED] = f"pKasso scan failed ({type(exc).__name__}): {exc}"
@@ -394,6 +399,7 @@ class CompoundProcessor:
 
         # Pre-compute helpers that stay constant across all pH values.
         self.ccd_template_noH = Chem.RemoveHs(Chem.Mol(mol_ccd))
+        self.pkasso_input_template = self.ccd_template_noH
         self.ccd_stereo: dict[tuple[str, ...], str] = {
             (name,): atom.stereo_config
             for name, atom in comp.atoms.items()
@@ -410,7 +416,7 @@ class CompoundProcessor:
         self.pkasso_scan: Optional[tuple[dict[float, ProtonatedState], dict[str, str]]] = None
         self.state_cache: Dict[str, Chem.Mol] = {}
         self.state_smiles: Dict[str, str] = {}
-        self.pick_cache: Dict[str, Optional[ConformerPick]] = {}
+        self.pick_cache: Dict[str, ConformerPick] = {}
         self.template_heavy_xyz: Optional[Dict[str, Tuple[float, float, float]]] = None
         self.template_coord_source = "unknown"
         self.hydrogen_bond_stereo: dict[tuple[str, str, str, str], bool] = {}
@@ -479,7 +485,9 @@ class CompoundProcessor:
             for atom in self.ccd_template_noH.GetAtoms()
             if atom.GetAtomicNum() != 1 and atom.HasProp("ccd_name")
         ]
-        if required_names and all(name in atom_xyz for name in required_names):
+        if required_names and all(
+            name in atom_xyz and all(map(isfinite, atom_xyz[name])) for name in required_names
+        ):
             return {name: atom_xyz[name] for name in required_names}
         return None
 
@@ -569,13 +577,48 @@ class CompoundProcessor:
                 return False
         return True
 
+    def _pkasso_embedding_template(self) -> Optional[Chem.Mol]:
+        """Build an embedding input from the CCD atom and bond declarations."""
+        template = Chem.Mol(self.ccd_template_noH)
+        Chem.RemoveStereochemistry(template)
+        if not self.ccd_stereo:
+            return template
+
+        try:
+            tetrahedral_sites = {}
+            for stereo in Chem.FindPotentialStereo(template):
+                if stereo.type != Chem.StereoType.Atom_Tetrahedral:
+                    continue
+                atom = template.GetAtomWithIdx(stereo.centeredOn)
+                site = (atom.GetProp("ccd_name"),)
+                if site in self.ccd_stereo:
+                    # The tag depends on neighbor order. Check its absolute label below.
+                    atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+                    tetrahedral_sites[site] = atom
+
+            if apply_ccd_double_bond_stereo(template, self.comp, check_coordinates=False):
+                return None
+            labels = self._ccd_cip_labels(template)
+            for site, atom in tetrahedral_sites.items():
+                if labels.get(site) != self.ccd_stereo[site]:
+                    atom.InvertChirality()
+            if self._ccd_cip_labels(template) != self.ccd_stereo:
+                return None
+
+            # pKasso serializes its input to SMILES, which needs the bond directions.
+            Chem.SetDoubleBondNeighborDirections(template)
+            return template
+        except (ValueError, RuntimeError) as exc:
+            self.logger.debug("%s: CCD stereo assignment failed: %s", self.comp.ccd_id, exc)
+            return None
+
     def _setup_geometry_template(self) -> None:
         """
         Establish a set of heavy-atom 3-D coordinates to be reused across all
         protonation states (avoids re-running ETKDG for every state).
         Preference order:
         1. CCD ideal/model coordinates.
-        2. ETKDG conformer for routes that do not require a CCD frame.
+        2. ETKDG conformer when the input chemistry can be embedded.
         """
         for atom_xyz, kind in (
             (self.ccd_ideal_atom_xyz, "ideal"),
@@ -586,10 +629,17 @@ class CompoundProcessor:
                 self._use_ccd_geometry_template(heavy_xyz, kind)
                 return
 
+        template = self.ccd_template_noH
         if self.route is not None and self.route.requires_pkasso:
-            return
+            template = self._pkasso_embedding_template()
+            if template is None:
+                self._warn_deviation(
+                    DeviationCode.CCD_STEREO_UNRESOLVED,
+                    "Neither CCD frame is complete and RDKit could not verify the declared CCD stereo for ETKDG",
+                )
+                return
 
-        template_pick = embed_single_conformer(self.ccd_template_noH, seed=self.seed)
+        template_pick = embed_single_conformer(template, seed=self.seed)
         if template_pick is None:
             self._warn_deviation(
                 DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED,
@@ -603,9 +653,21 @@ class CompoundProcessor:
             for atom in template_pick.molH.GetAtoms()
             if atom.GetAtomicNum() != 1 and atom.HasProp("ccd_name")
         }
-        self.template_heavy_xyz = xyz_map
+        heavy_xyz = self._complete_ccd_heavy_xyz(xyz_map)
+        if heavy_xyz is None:
+            self._warn_deviation(
+                DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED,
+                "RDKit ETKDG returned an incomplete heavy-atom coordinate template",
+            )
+            return
+
+        self.pkasso_input_template = template
+        self.template_heavy_xyz = heavy_xyz
         self.template_coord_source = "rdkit_etkdg"
-        message = "Using a reusable RDKit ETKDG geometry template"
+        message = (
+            "Neither CCD frame is complete. "
+            "Using a reusable RDKit ETKDG geometry template from the CCD atom and bond tables"
+        )
         self._warn_deviation(DeviationCode.RDKIT_ETKDG_GEOMETRY_FALLBACK, message)
         self.visual_debug.template_xyz(
             "geometry_template_rdkit_etkdg",
@@ -614,7 +676,8 @@ class CompoundProcessor:
                 normalize_ccd_atom_name(atom_id): normalize_element_symbol(atom.element)
                 for atom_id, atom in self.comp.atoms.items()
             },
-            {"source": "RDKit ETKDG fallback", "seed": self.seed, "method": template_pick.method},
+            {"source": "RDKit ETKDG fallback", "input": "CCD atom and bond tables",
+             "seed": self.seed, "method": template_pick.method},
         )
 
     # CONFORMER MANAGEMENT
@@ -658,7 +721,7 @@ class CompoundProcessor:
         return seeded
 
     def _build_conformer_pick(self, mol: Chem.Mol) -> Optional[ConformerPick]:
-        """Place hydrogens with the original CCD heavy-atom positions held fixed."""
+        """Place hydrogens with the template heavy-atom positions held fixed."""
         try:
             seeded = self._with_template_coordinates(mol)
             if seeded is None:
@@ -679,29 +742,6 @@ class CompoundProcessor:
             else "ccd_template_transfer"
         )
         return ConformerPick(molH=molH, method=method, seed=self.seed)
-
-    def _ensure_conformer(self, state_id: str) -> Optional[ConformerPick]:
-        """
-        Return (or build) the 3-D conformer for a protonation state identified
-        by *state_id*.
-        The strategy is:
-        1. Transfer heavy-atom coordinates from the geometry template.
-        2. Return None when no reusable template can support this state.
-        """
-        if state_id in self.pick_cache:
-            return self.pick_cache[state_id]
-
-        m = self.state_cache.get(state_id)
-        if m is None:
-            self.pick_cache[state_id] = None
-            return None
-
-        pick = self._build_conformer_pick(m)
-        if pick is None:
-            self.pick_cache[state_id] = None
-            return None
-        self.pick_cache[state_id] = pick
-        return pick
 
     # STATE TRACKING
 

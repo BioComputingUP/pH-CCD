@@ -47,9 +47,9 @@ def _dihedral_stereo_conflicts(
 
 
 def apply_ccd_double_bond_stereo(
-    template: Chem.Mol, comp: CCDCompound
+    template: Chem.Mol, comp: CCDCompound, *, check_coordinates: bool = True
 ) -> dict[tuple[str, str], str]:
-    """Fill unassigned E/Z tags when the declaration agrees with the coordinates."""
+    """Fill unassigned E/Z tags, checking the coordinate frame by default."""
     declarations = {
         frozenset((bond.atom_id_1, bond.atom_id_2)): bond.stereo_config
         for bond in comp.bonds if bond.stereo_config in {"E", "Z"}
@@ -83,7 +83,7 @@ def apply_ccd_double_bond_stereo(
 
     # Cis relative to the chosen references can be E or Z in CIP order.
     rdCIPLabeler.AssignCIPLabels(template, atomsToLabel=[], bondsToLabel=list(candidates))
-    conformer = template.GetConformer()
+    conformer = template.GetConformer() if check_coordinates else None
     for index, (declared, names) in candidates.items():
         bond = template.GetBondWithIdx(index)
         if not bond.HasProp("_CIPCode"):
@@ -94,7 +94,7 @@ def apply_ccd_double_bond_stereo(
         bond.ClearProp("_CIPCode")
         left, right = bond.GetStereoAtoms()
         references = (left, bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), right)
-        if _dihedral_stereo_conflicts(conformer, references, trans):
+        if conformer is not None and _dihedral_stereo_conflicts(conformer, references, trans):
             bond.SetStereo(Chem.BondStereo.STEREONONE)
             skipped[names] = "coordinates do not support declared E/Z"
         elif trans:
