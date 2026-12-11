@@ -50,10 +50,10 @@ from .output import (
 )
 from .protonation import (
     AminoAcidProtonationBuilder,
-    scan_with_pkasso,
     NucleobaseProtonationOverlay,
     NucleotideProtonationBuilder,
     PKassoScanTimeout,
+    scan_with_pkasso_deadline as scan_with_pkasso,
 )
 from .routing import BiopolymerPkaKind, ProcessingRecoveryKind, ProcessingRoute, ProcessingRouteKind
 from .visual_debug import VisualDebugSession

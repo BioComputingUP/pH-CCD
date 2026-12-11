@@ -8,10 +8,17 @@ existing CCD-specific biopolymer models:
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import logging
+import multiprocessing
+import os
+import signal
+import sys
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from math import ceil
+from multiprocessing.util import Finalize
 from threading import Lock, get_ident
 from time import monotonic
 from typing import Callable, Dict, Generator, Iterator, Mapping, Optional, Set, Tuple
@@ -638,7 +645,7 @@ def pkasso_scan_reader(
 
 
 def scan_with_pkasso(
-    mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None]
+    mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None], *, deadline: float | None = None
 ) -> Iterator[tuple[float, str, Chem.Mol]]:
     """Yield the predominant state for each pH using MolGpKa."""
     library_logger = logging.getLogger("pkasso")
@@ -649,7 +656,8 @@ def scan_with_pkasso(
     library_logger.propagate = False
     library_logger.addHandler(handler)
     try:
-        deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
+        if deadline is None:
+            deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
         molecule_at = pkasso_scan_reader(
             mol,
             ph_grid,
@@ -684,10 +692,81 @@ def scan_with_pkasso(
             warn(message)
 
 
+_pkasso_pool: ProcessPoolExecutor | None = None
+_pkasso_pool_lock = Lock()
+
+
+def _initialize_pkasso_process(parent_pid: int) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform == "linux":
+        # Stop the scan if the generator kills its worker on Ctrl+C.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) == -1:  # PR_SET_PDEATHSIG
+            raise OSError(ctypes.get_errno(), "Could not set the pKasso parent-death signal")
+        if os.getppid() != parent_pid:
+            os._exit(1)
+
+
+def _run_pkasso_scan(molecule: bytes, ph_grid: list[float], deadline: float):
+    warnings = []
+    try:
+        states = scan_with_pkasso(Chem.Mol(molecule), ph_grid, warnings.append, deadline=deadline)
+        outcome = [(ph, smiles, mol.ToBinary(Chem.PropertyPickleOptions.AllProps)) for ph, smiles, mol in states]
+    except (PKassoScanTimeout, PKassoPredictionError) as exc:
+        outcome = exc
+    except Exception as exc:
+        outcome = RuntimeError(f"{type(exc).__name__}: {exc}")
+    return outcome, warnings
+
+
+def _stop_pkasso_pool() -> None:
+    global _pkasso_pool
+    pool, _pkasso_pool = _pkasso_pool, None
+    if pool is not None:
+        # Python 3.12 has no public API to kill an executor worker.
+        for process in list(pool._processes.values()):
+            process.kill()
+        pool.shutdown(cancel_futures=True)
+
+
+# A generator worker must close its inner pool before joining its children.
+Finalize(None, _stop_pkasso_pool, exitpriority=1)
+
+
+def scan_with_pkasso_deadline(
+    mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None]
+) -> list[tuple[float, str, Chem.Mol]]:
+    """Return a complete scan or raise so the generator can use fixed CCD."""
+    global _pkasso_pool
+    molecule = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
+    with _pkasso_pool_lock:
+        if _pkasso_pool is None:
+            _pkasso_pool = ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+                initializer=_initialize_pkasso_process, initargs=(os.getpid(),),
+            )
+        deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
+        try:
+            future = _pkasso_pool.submit(_run_pkasso_scan, molecule, ph_grid, deadline)
+            outcome, warnings = future.result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError as exc:
+            _stop_pkasso_pool()
+            raise PKassoScanTimeout(f"pKasso reached its {_PKASSO_SCAN_TIMEOUT_SECONDS:g}-second scan limit") from exc
+        except BaseException:
+            _stop_pkasso_pool()
+            raise
+
+    for warning in warnings:
+        warn(warning)
+    if isinstance(outcome, Exception):
+        raise outcome
+    return [(ph, smiles, Chem.Mol(molecule)) for ph, smiles, molecule in outcome]
+
+
 def validate_pkasso_backend() -> None:
     """Exercise MolGpKa initialization and prediction on a small ampholyte."""
     warnings: list[str] = []
     probe = Chem.MolFromSmiles("NCC(=O)O")
-    if not list(scan_with_pkasso(probe, [7.0], warnings.append)):
+    if not scan_with_pkasso_deadline(probe, [7.0], warnings.append):
         detail = "; ".join(warnings) or "No usable state returned for the startup probe"
         raise PKassoPredictionError(detail)
