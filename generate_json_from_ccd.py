@@ -4,11 +4,20 @@ import argparse
 import logging
 import multiprocessing
 import os
+import signal
 import sys
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
-from typing import DefaultDict, Dict, Iterable, List, Optional, Tuple
+from itertools import islice
+from typing import DefaultDict, Dict, Iterable, Iterator, List, Optional, Tuple
+
+# Apply before importing native libraries. Spawned workers inherit these limits.
+if __name__ == "__main__":
+    for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+        os.environ[variable] = "1"
 
 try:
     from tqdm.auto import tqdm
@@ -17,8 +26,14 @@ except ImportError:
 
 # Project modules
 from ccd_ph_dict.ccd_parser import parse_ccd_cif
-from ccd_ph_dict.constants import DeviationCode, DEFAULT_ETKDG_SEED, PH_MAX_FIXED, PH_MIN_FIXED
-from ccd_ph_dict.protonation import MolscrubProtonation
+from ccd_ph_dict.constants import (
+    DEFAULT_ETKDG_SEED,
+    INFORMATIONAL_DEVIATION_CODES,
+    PH_MAX_FIXED,
+    PH_MIN_FIXED,
+    DeviationCode,
+)
+from ccd_ph_dict.protonation import validate_pkasso_backend
 from ccd_ph_dict.pymol_geometry import _PYMOL_AVAILABLE
 from ccd_ph_dict.routing import classify_processing_route, route_family_for_report
 from ccd_ph_dict.utils import (
@@ -26,7 +41,7 @@ from ccd_ph_dict.utils import (
     load_skiplist,
     normalize_requested_ccd_id,
 )
-from ccd_ph_dict.worker import WorkerResult, process_one
+from ccd_ph_dict.worker import WorkerResult, configure_rdkit_logging, process_one
 
 
 _PH_TENTH = Decimal("0.1") # Constant representing one decimal place
@@ -36,14 +51,19 @@ _RUN_LOG_PREFIX = "ccd_ph_dict_run"
 
 _FALLBACK_LABELS = {
     DeviationCode.CCD_FALLBACK_NO_PROTONATION_STATES: "Direct CCD->PyMOL fallback after no usable protonation states with geometry",
-    DeviationCode.NUCLEOBASE_OVERLAY_FALLBACK_TO_MOLSCRUB: "Nucleobase overlay fallback to molscrub",
+    DeviationCode.NUCLEOBASE_OVERLAY_FALLBACK_TO_PKASSO: "Nucleobase overlay fallback to pKasso",
     DeviationCode.OPENBABEL_HBOND_RDKIT_FALLBACK: "OpenBabel H-bond fallback to RDKit",
     DeviationCode.RDKIT_ETKDG_GEOMETRY_FALLBACK: "Reusable RDKit ETKDG geometry template",
     DeviationCode.SANITIZE_FAILED_FIXED_CCD_FALLBACK: "Sanitize failure fallback to fixed CCD",
 }
 
 _WARNING_LABELS = {
-    DeviationCode.MOLSCRUB_MCS_ATOM_NAME_AMBIGUITY: "ambiguous CCD atom-name mapping",
+    DeviationCode.CCD_STEREO_UNRESOLVED: "unresolved CCD stereochemistry",
+    DeviationCode.PKASSO_PREDICTION_FAILED: "pKasso prediction failed",
+    DeviationCode.PKASSO_PREDICTION_WARNING: "pKasso prediction warning",
+    DeviationCode.PKASSO_SCAN_TIMEOUT: "pKasso scan timed out",
+    DeviationCode.PKASSO_RECONSTRUCTION_FAILED: "pKasso state reconstruction failed",
+    DeviationCode.PKASSO_ATOM_MAPPING_SEARCH_LIMIT: "CCD atom mapping search limit reached",
     DeviationCode.PARTIAL_H_GEOMETRY: "partial hydrogen geometry fields",
     DeviationCode.PH_GAP_STATE_PROPAGATION: "pH gaps filled by nearest-neighbor propagation",
     DeviationCode.RDKIT_ETKDG_TEMPLATE_FAILED: "failed RDKit ETKDG geometry-template generation",
@@ -191,8 +211,13 @@ def _log_compound_summary_report(
 
     logger.info("Warnings (%d compounds):", warning_total)
     if warning_by_code:
+        pkasso_failed_ids = set(warning_by_code.get(DeviationCode.PKASSO_PREDICTION_FAILED, ()))
         for code in sorted(warning_by_code, key=lambda item: _WARNING_LABELS.get(item, item)):
             ids = warning_by_code[code]
+            if code == DeviationCode.PKASSO_PREDICTION_WARNING:
+                ids = [cid for cid in ids if cid not in pkasso_failed_ids]
+                if not ids:
+                    continue
             logger.info(
                 "- Compounds with %s (%d): %s",
                 _WARNING_LABELS.get(code, code),
@@ -204,6 +229,39 @@ def _log_compound_summary_report(
 
     logger.info("Skipped compounds (%d): %s", len(skipped), _format_compound_list(skipped))
     logger.info("Compounds with errors (%d): %s", len(errors), _format_compound_list(errors))
+
+
+def _check_pkasso_backend(
+    logger: logging.Logger, executor: Optional[ProcessPoolExecutor] = None
+) -> None:
+    try:
+        if executor is None:
+            validate_pkasso_backend()
+        else:
+            executor.submit(validate_pkasso_backend).result()
+    except Exception as exc:
+        logger.error("pKasso startup check failed (%s): %s", type(exc).__name__, exc)
+        sys.exit(2)
+
+
+def _initialize_worker() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    configure_rdkit_logging()
+
+
+def _process_parallel(
+    tasks: Iterable[Tuple], jobs: int, executor: ProcessPoolExecutor
+) -> Iterator[WorkerResult]:
+    task_iter = iter(tasks)
+    # Keep workers supplied without creating a future for every CCD compound.
+    pending = {executor.submit(process_one, task) for task in islice(task_iter, 2 * jobs)}
+    while pending:
+        completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for future in completed:
+            yield future.result()
+            task = next(task_iter, None)
+            if task is not None:
+                pending.add(executor.submit(process_one, task))
 
 
 def main() -> None:
@@ -251,9 +309,6 @@ def main() -> None:
     if args.jobs < 1:
         ap.error("--jobs must be >= 1")
 
-    if args.jobs > 1 and _PYMOL_AVAILABLE:
-        multiprocessing.set_start_method("spawn", force=True)
-
     run_log_path = None
     if args.verbose:
         reports_dir = "reports"
@@ -284,13 +339,6 @@ def main() -> None:
         os.makedirs(visual_debug_dir, exist_ok=True)
         if args.verbose:
             logger.info("Visual debug checkpoints: %s", visual_debug_dir)
-    if args.jobs > 1 and args.verbose:
-        logger.info(
-            "Parallel mode: %d workers (start_method=%s)",
-            args.jobs,
-            multiprocessing.get_start_method(),
-        )
-
     wanted = (
         {normalize_requested_ccd_id(x) for x in (args.ids or []) if normalize_requested_ccd_id(x)}
         or None
@@ -339,17 +387,18 @@ def main() -> None:
     if tqdm is None and args.verbose:
         logger.warning("tqdm not installed; progress bar disabled")
 
-    need_molscrub = any(
-        cid not in skip and classify_processing_route(comp).requires_molscrub
+    need_pkasso = any(
+        cid not in skip and classify_processing_route(comp).requires_pkasso
         for cid, comp in selected_items
-    ) # Returns true at first compound that needs Molscrub
-    if need_molscrub and not MolscrubProtonation.available():
-        logger.error(
-            "molscrub unavailable or its default pKa data could not be loaded "
-            "(required for non-standard compounds): %s",
-            MolscrubProtonation.unavailable_reason(),
+    )
+    # Start clean interpreters when running native inference or PyMOL in workers.
+    worker_context = multiprocessing.get_context("spawn" if need_pkasso or _PYMOL_AVAILABLE else None)
+    if args.jobs > 1 and args.verbose:
+        logger.info(
+            "Parallel mode: %d workers (start_method=%s)",
+            args.jobs,
+            worker_context.get_start_method(),
         )
-        sys.exit(2)
 
     tasks = [
         (
@@ -378,11 +427,12 @@ def main() -> None:
             for levelno, msg in res.log_records:
                 logger.log(levelno, "%s", msg)
         for code, msg in res.deviation_warnings:
-            logger.warning("%s deviation [%s]: %s", res.cid, code, msg)
+            level = logging.INFO if code in INFORMATIONAL_DEVIATION_CODES else logging.WARNING
+            logger.log(level, "%s deviation [%s]: %s", res.cid, code, msg)
 
         deviation_codes = {code for code, _msg in res.deviation_warnings}
         fallback_codes = deviation_codes & set(_FALLBACK_LABELS)
-        warning_codes = deviation_codes - fallback_codes
+        warning_codes = deviation_codes - fallback_codes - INFORMATIONAL_DEVIATION_CODES
         states = res.report_info.get("states")
         if states is None and res.extra and res.extra.startswith("states="):
             states = res.extra.split("=", 1)[1]
@@ -423,6 +473,9 @@ def main() -> None:
                 logger.error("%s error (states=%s): %s", res.cid, states or "?", reason)
 
     if args.jobs == 1:
+        configure_rdkit_logging()
+        if need_pkasso:
+            _check_pkasso_backend(logger)
         iterator: object = tasks
         if tqdm is not None and total > 0:
             iterator = tqdm(tasks, total=total, desc="CCD", unit="cmp",
@@ -432,15 +485,42 @@ def main() -> None:
             if tqdm is not None and total > 0:
                 iterator.set_postfix(ok=n_ok, skip=n_skip, err=n_err, refresh=False)  # type: ignore[union-attr]
     else:
-        with multiprocessing.Pool(processes=args.jobs) as pool:
-            results_iter = pool.imap_unordered(process_one, tasks, chunksize=1)
-            if tqdm is not None and total > 0:
-                results_iter = tqdm(results_iter, total=total, desc="CCD", unit="cmp",
-                                    dynamic_ncols=True, smoothing=0.1)
-            for res in results_iter:
-                collect_result(res)
-                if tqdm is not None and total > 0:
-                    results_iter.set_postfix(ok=n_ok, skip=n_skip, err=n_err, refresh=False)  # type: ignore[union-attr]
+        try:
+            with ProcessPoolExecutor(
+                max_workers=args.jobs,
+                mp_context=worker_context,
+                initializer=_initialize_worker,
+            ) as executor:
+                try:
+                    if need_pkasso:
+                        _check_pkasso_backend(logger, executor)
+                    results_iter = _process_parallel(tasks, args.jobs, executor)
+                    if tqdm is not None and total > 0:
+                        results_iter = tqdm(results_iter, total=total, desc="CCD", unit="cmp",
+                                            dynamic_ncols=True, smoothing=0.1)
+                    for res in results_iter:
+                        collect_result(res)
+                        if tqdm is not None and total > 0:
+                            results_iter.set_postfix(ok=n_ok, skip=n_skip, err=n_err, refresh=False)  # type: ignore[union-attr]
+                except KeyboardInterrupt:
+                    # Python 3.12 has no public API to kill executor workers.
+                    for worker in list(executor._processes.values()):
+                        worker.kill()
+                    logger.warning(
+                        "Generation interrupted (%d/%d results received). Do not convert this output directory.",
+                        n_ok + n_skip + n_err,
+                        total,
+                    )
+                    raise SystemExit(130) from None
+        except BrokenProcessPool as exc:
+            logger.error(
+                "A worker process exited abruptly. Generation is incomplete (%d/%d results received). "
+                "Do not convert this output directory. %s",
+                n_ok + n_skip + n_err,
+                total,
+                exc,
+            )
+            sys.exit(1)
 
     logger.info("Summary: ok=%d  skipped=%d  error=%d", n_ok, n_skip, n_err)
     if reasons:

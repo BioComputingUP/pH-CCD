@@ -106,6 +106,7 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
         atom_ids = [normalize_ccd_atom_name(x) for x in _col(atom_table, "atom_id")]
         elements = _col(atom_table, "type_symbol")
         charges = _col(atom_table, "charge")
+        atom_stereo = _col(atom_table, "pdbx_stereo_config")
         model_xs = _col(atom_table, "model_Cartn_x")
         model_ys = _col(atom_table, "model_Cartn_y")
         model_zs = _col(atom_table, "model_Cartn_z")
@@ -136,6 +137,7 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
                 charge=charge,
                 model_xyz=_row_xyz(model_xs, model_ys, model_zs, i),
                 ideal_xyz=_row_xyz(ideal_xs, ideal_ys, ideal_zs, i),
+                stereo_config=strip_wrapping_quotes(atom_stereo[i]).upper() if i < len(atom_stereo) else None,
             )
 
         # Bonds
@@ -146,6 +148,7 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
             a2s = [normalize_ccd_atom_name(x) for x in _col(bond_table, "atom_id_2")]
             orders = _col(bond_table, "value_order")
             aromatic_flags = _col(bond_table, "pdbx_aromatic_flag")
+            stereo_configs = _col(bond_table, "pdbx_stereo_config")
 
             if a1s and a2s:
                 n = min(len(a1s), len(a2s))
@@ -153,10 +156,11 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
                     orders = ["SING"] * n
                 orders = (orders + ["SING"] * n)[:n]
                 aromatic_flags = (aromatic_flags + [""] * n)[:n]
+                stereo_configs = (stereo_configs + [""] * n)[:n]
                 malformed_bond_rows = 0
 
-                for a1, a2, order, aromatic in zip(
-                    a1s[:n], a2s[:n], orders[:n], aromatic_flags[:n]
+                for a1, a2, order, aromatic, stereo in zip(
+                    a1s[:n], a2s[:n], orders, aromatic_flags, stereo_configs
                 ):
                     if not a1 or not a2:
                         malformed_bond_rows += 1
@@ -171,6 +175,7 @@ def parse_ccd_cif(ccd_path: str, logger: logging.Logger) -> Dict[str, CCDCompoun
                     bonds.append(CCDBond(
                         atom_id_1=a1, atom_id_2=a2,
                         order=order.upper(), aromatic_flag=arom_flag,
+                        stereo_config=strip_wrapping_quotes(stereo).upper() or None,
                     ))
                 if malformed_bond_rows:
                     logger.warning(

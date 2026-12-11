@@ -11,8 +11,14 @@ from rdkit.Chem.rdchem import BondType
 
 class DeviationCode:
     CCD_FALLBACK_NO_PROTONATION_STATES = "ccd_fallback_no_protonation_states"
-    MOLSCRUB_MCS_ATOM_NAME_AMBIGUITY = "molscrub_mcs_atom_name_ambiguity"
-    NUCLEOBASE_OVERLAY_FALLBACK_TO_MOLSCRUB = "nucleobase_overlay_fallback_to_molscrub"
+    CCD_STEREO_UNRESOLVED = "ccd_stereo_unresolved"
+    PKASSO_PREDICTION_FAILED = "pkasso_prediction_failed"
+    PKASSO_PREDICTION_WARNING = "pkasso_prediction_warning"
+    PKASSO_SCAN_TIMEOUT = "pkasso_scan_timeout"
+    PKASSO_RECONSTRUCTION_FAILED = "pkasso_reconstruction_failed"
+    PKASSO_ATOM_MAPPING_AMBIGUITY = "pkasso_atom_mapping_ambiguity"
+    PKASSO_ATOM_MAPPING_SEARCH_LIMIT = "pkasso_atom_mapping_search_limit"
+    NUCLEOBASE_OVERLAY_FALLBACK_TO_PKASSO = "nucleobase_overlay_fallback_to_pkasso"
     OPENBABEL_HBOND_RDKIT_FALLBACK = "openbabel_hbond_rdkit_fallback"
     PH_GAP_STATE_PROPAGATION = "ph_gap_state_propagation"
     PARTIAL_H_GEOMETRY = "partial_h_geometry"
@@ -20,12 +26,16 @@ class DeviationCode:
     RDKIT_ETKDG_TEMPLATE_FAILED = "rdkit_etkdg_template_failed"
     SANITIZE_FAILED_FIXED_CCD_FALLBACK = "sanitize_failed_fixed_ccd_fallback"
 
+
+INFORMATIONAL_DEVIATION_CODES = frozenset({DeviationCode.PKASSO_ATOM_MAPPING_AMBIGUITY})
+
+
 class ProtonationSource:
     AMINO_ACID_PKA_MODEL = "amino_acid_pka_model"
     BIOPOLYMER_LIKE_NUCLEOBASE_OVERLAY = "nucleobase_overlay"
     CCD_ORIGINAL = "ccd_original"
     FIXED_CCD_DIRECT_GEOMETRY = "ccd_direct_geometry"
-    MOLSCRUB = "molscrub"
+    PKASSO = "pkasso"
     NUCLEOTIDE_PKA_MODEL = "nucleotide_pka_model"
 
 
@@ -34,7 +44,6 @@ class ProtonationSource:
 DEFAULT_ETKDG_SEED = 2026
 PH_MIN_FIXED = 0.0
 PH_MAX_FIXED = 14.0
-
 
 # METALS / METALLOIDS (collected form atom symbols present in CCD, then classified)
 

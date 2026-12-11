@@ -11,8 +11,15 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from rdkit import Chem
 
-from .constants import ProtonationSource
-from .geometry import assign_h_names_ccd_style, build_rdkit_geometry_entries
+from .constants import DeviationCode, ProtonationSource
+from .geometry import (
+    assign_h_names_ccd_style,
+    build_rdkit_geometry_entries,
+    double_bond_reference_side,
+    flip_double_bond_hydrogen,
+    hydrogen_double_bond_references,
+    restore_origin_hydrogen_positions,
+)
 from .hbond import compute_atom_formal_charges, compute_charge_summary_from_ccd
 from .models import CCDCompound
 from .pymol_geometry import extract_fixed_ccd_pymol_geometry_and_hbond
@@ -81,16 +88,16 @@ def _state_model_metadata(
             "Fixed CCD compound: one CCD-preserved state for all pH values",
         )
 
-    if engine == "molscrub_with_nucleobase_overlay":
+    if engine == "pkasso_with_nucleobase_overlay":
         return (
             "rule_based_state_lookup",
-            "molscrub protonation rules are applied to the full molecule, then "
+            "pKasso MolGpKa selects the predominant microstate at each pH, then "
             "nucleobase protonation is replaced by the internal nucleotide pKa model",
         )
-    if engine == "molscrub":
+    if engine == "pkasso":
         return (
             "rule_based_state_lookup",
-            "molscrub protonation rules are applied deterministically to select one form per pH",
+            "pKasso MolGpKa selects the predominant microstate at each pH",
         )
     return "rule_based_state_lookup", "Rule-based protonation by pH; deterministic lookup"
 
@@ -122,7 +129,7 @@ def make_output_record(
     states: List[dict],
     ph_map: Dict[str, str],
     num_discovered_states: int = 0,
-    engine: str = "molscrub",
+    engine: str = "pkasso",
     recovery: Optional[ProcessingRecoveryKind] = None,
 ) -> dict:
     """
@@ -282,7 +289,7 @@ def _build_one_state_record(
 ) -> dict:
     state_mol = processor.state_cache[state_id]
     smiles = processor.state_smiles[state_id]
-    pick = processor._ensure_conformer(state_id)
+    pick = processor.pick_cache.get(state_id)
     final_state_id = processor._visual_debug_final_state_id_by_state_id.get(
         state_id, state_id
     )
@@ -301,10 +308,46 @@ def _build_one_state_record(
         )
 
     molH = pick.molH
+    ccd_atom_xyz = {
+        "ccd_ideal": processor.ccd_ideal_atom_xyz,
+        "ccd_model": processor.ccd_model_atom_xyz,
+    }.get(processor.template_coord_source)
     hidx_to_name = assign_h_names_ccd_style(
-        molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids
+        molH, processor.ccd_heavy_to_hnames, processor.forbidden_ids, ccd_atom_xyz=ccd_atom_xyz
     )
-    all_h_entries = build_rdkit_geometry_entries(molH, hidx_to_name)
+    unplaced_h_indices = restore_origin_hydrogen_positions(molH, hidx_to_name, ccd_atom_xyz)
+    if unplaced_h_indices:
+        processor.omitted_h_counts[final_state_id] = len(unplaced_h_indices)
+    if processor.hydrogen_bond_stereo:
+        names = {atom.GetIdx(): atom.GetProp("ccd_name") for atom in molH.GetAtoms()
+                 if atom.GetAtomicNum() != 1}
+        names.update({idx: name for idx, (name, _) in hidx_to_name.items()})
+        placed = {name: idx for idx, name in names.items() if idx not in unplaced_h_indices}
+        applicable = {frozenset((names[a], names[b])) for _, a, b, _ in hydrogen_double_bond_references(molH)}
+        for refs, expected in processor.hydrogen_bond_stereo.items():
+            if frozenset(refs[1:3]) not in applicable:
+                continue
+            observed = None
+            if all(name in placed for name in refs):
+                indices = tuple(placed[name] for name in refs)
+                observed = double_bond_reference_side(molH.GetConformer(), indices)
+                if observed is not None and observed != expected and flip_double_bond_hydrogen(molH, indices, expected):
+                    observed = expected
+                    processor.logger.debug("%s: Corrected hydrogen placement at %s in state %s",
+                                           processor.comp.ccd_id, "–".join(refs[1:3]), final_state_id)
+            site = "–".join(refs[1:3])
+            if observed is None:
+                processor._warn_deviation(DeviationCode.CCD_STEREO_UNRESOLVED,
+                                          f"Could not verify hydrogen-dependent stereo at {site} in state {final_state_id}")
+            elif observed != expected:
+                processor._warn_deviation(DeviationCode.CCD_STEREO_UNRESOLVED,
+                                          f"Hydrogen-dependent stereo at {site} disagrees with CCD geometry in state {final_state_id}")
+            else:
+                processor.logger.debug("%s: Verified hydrogen-dependent stereo at %s in state %s",
+                                       processor.comp.ccd_id, site, final_state_id)
+    all_h_entries = build_rdkit_geometry_entries(
+        molH, hidx_to_name, unplaced_h_indices=unplaced_h_indices
+    )
     processor.visual_debug.mol3d(
         f"state_{final_state_id}_rdkit_geometry",
         molH,
@@ -316,13 +359,17 @@ def _build_one_state_record(
             "conformer_method": pick.method,
         },
         name_overrides={idx: name for idx, (name, _) in hidx_to_name.items()},
+        unplaced_atom_indices=unplaced_h_indices,
         state_id=final_state_id,
     )
     conformer_info = {
         "embed_method": pick.method,
+        "coordinate_source": processor.template_coord_source,
         "seed": pick.seed,
         "nconf": 1,
     }
+    if unplaced_h_indices:
+        conformer_info["unplaced_hydrogens"] = sorted(hidx_to_name[idx][0] for idx in unplaced_h_indices)
 
     ph_aware = state_mol.HasProp("_ph_aware") and state_mol.GetProp("_ph_aware") == "true"
     export_smiles = smiles

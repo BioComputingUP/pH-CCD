@@ -1,24 +1,31 @@
 """
 Protonation-state builders.
-Three strategies:
+Protonation uses pKasso with MolGpKa for general compounds and retains the
+existing CCD-specific biopolymer models:
     - AminoAcidProtonationBuilder: Deterministic pKa-model for the 20 standard amino acids.
     - NucleotideProtonationBuilder: Deterministic pKa-model for RNA/DNA nucleotide monomers.
-    - MolscrubProtonation: General-purpose molscrub protonation using its RDKit reaction tables.
 """
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import logging
-from typing import Dict, Mapping, Optional, Set, Tuple
+import multiprocessing
+import os
+import signal
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from math import ceil
+from multiprocessing.util import Finalize
+from threading import Lock, get_ident
+from time import monotonic
+from typing import Callable, Dict, Generator, Iterator, Mapping, Optional, Set, Tuple
 
-from rdkit import Chem
+from rdkit import Chem, rdBase
+from rdkit.Chem import rdDistGeom
 from rdkit.Chem.rdchem import BondType
-
-try:
-    from molscrub import AcidBaseConjugator
-except Exception:  
-    AcidBaseConjugator = None  # type: ignore[assignment]
 
 from .constants import (
     AA_TITRATABLE_H_PKA,
@@ -220,8 +227,7 @@ class NucleobaseProtonationOverlay(ProtonationStateBuilder):
     Override only purine/pyrimidine protonation after a general backend run.
     The overlay builds a base-only nucleotide pKa reference from the original
     CCD molecule, then copies hydrogen-count and formal-charge state for the
-    nucleobase atoms onto a molscrub result.  Non-base atoms stay exactly as
-    molscrub produced them.
+    nucleobase atoms onto the pKasso result.
     """
 
     @dataclasses.dataclass
@@ -367,7 +373,7 @@ class NucleobaseProtonationOverlay(ProtonationStateBuilder):
         return m_noH
 
     @staticmethod
-    def _find_atom_by_name_or_origin(
+    def _find_overlay_atom_by_name(
         mol: Chem.Mol,
         ccd_name: str,
     ) -> Optional[Chem.Atom]:
@@ -448,10 +454,10 @@ class NucleobaseProtonationOverlay(ProtonationStateBuilder):
         copied = 0
         copied_atom_pairs: Dict[str, Tuple[Chem.Atom, Chem.Atom]] = {}
         for atom_name in sorted(overlay_atoms):
-            src = NucleobaseProtonationOverlay._find_atom_by_name_or_origin(
+            src = NucleobaseProtonationOverlay._find_overlay_atom_by_name(
                 reference, atom_name
             )
-            dst = NucleobaseProtonationOverlay._find_atom_by_name_or_origin(
+            dst = NucleobaseProtonationOverlay._find_overlay_atom_by_name(
                 mol, atom_name
             )
             if src is None or dst is None:
@@ -497,208 +503,270 @@ class NucleobaseProtonationOverlay(ProtonationStateBuilder):
             canonical_smiles=smiles_can,
         )
 
-# MOLSCRUB PROTONATION
+class PKassoPredictionError(RuntimeError):
+    """pKasso signalled that it returned its input instead of a prediction."""
 
-class MolscrubProtonation:
-    """Deterministic protonation via molscrub's acid/base reaction tables."""
 
-    @dataclasses.dataclass
-    class Result:
-        """Molscrub protonation result."""
+class PKassoScanTimeout(TimeoutError):
+    """The compound exhausted its pKasso scan budget."""
 
-        ok: bool
-        mol_noH: Optional[Chem.Mol] = None
-        canonical_smiles: Optional[str] = None
-        error_kind: Optional[str] = None
 
-    @dataclasses.dataclass
-    class InputTemplate:
-        """Prepared molscrub input molecule with atom-origin metadata."""
+class _PKassoWarnings(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
 
-        ok: bool
-        mol_noH: Optional[Chem.Mol] = None
-        canonical_smiles: Optional[str] = None
-        error_kind: Optional[str] = None
+    def emit(self, record: logging.LogRecord) -> None:
+        # Report any resulting embedding or reconstruction failure separately.
+        if (
+            record.levelno == logging.WARNING
+            and record.msg == "Removed incompatible atom stereochemistry at atom map indices %s."
+        ):
+            return
+        self.messages.append(record.getMessage())
 
-    _CONJUGATOR: Optional["AcidBaseConjugator"] = None # type: ignore
-    _CONJUGATOR_ERROR: Optional[str] = None
 
-    @classmethod
-    def _conjugator(cls) -> Optional["AcidBaseConjugator"]: # type: ignore
-        if AcidBaseConjugator is None:
-            cls._CONJUGATOR_ERROR = "import_failed"
-            return None
-        if cls._CONJUGATOR is None:
-            try:
-                cls._CONJUGATOR = AcidBaseConjugator.from_default_data_files()
-                cls._CONJUGATOR_ERROR = None
-            except Exception as exc:
-                cls._CONJUGATOR_ERROR = type(exc).__name__
-                return None
-        return cls._CONJUGATOR
+_PKASSO_EMBEDDING_LOCK = Lock()
+_PKASSO_SCAN_TIMEOUT_SECONDS = 120
+PKASSO_TOP_FRACTION = 1.0 - 1e-12
 
-    @classmethod
-    def available(cls) -> bool:
-        """Return whether molscrub and its default pKa data can be loaded."""
-        return cls._conjugator() is not None
 
-    @classmethod
-    def unavailable_reason(cls) -> str:
-        """Return a compact reason from the latest molscrub availability check."""
-        cls._conjugator()
-        return cls._CONJUGATOR_ERROR or "unknown"
+def _pkasso_seconds_remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise PKassoScanTimeout
+    return remaining
 
-    @staticmethod
-    def prepare_input_template(mol_in: Chem.Mol) -> "MolscrubProtonation.InputTemplate":
-        """
-        Return the exact heavy-atom template passed into molscrub reactions.
-        The returned molecule has hydrogens removed, is sanitized, and carries
-        ccd_origin_idx on every heavy atom.
-        Protonation uses this same helper so visual-debug input checkpoints
-        cannot diverge from the real reaction input.
-        """
+
+def _can_embed_within_pkasso_budget(mol: Chem.Mol, deadline: float) -> bool:
+    mol_h = Chem.AddHs(Chem.Mol(mol))
+    # RDKit embeds fragments separately. Refresh the shared budget for each one.
+    for fragment in Chem.GetMolFrags(mol_h, asMols=True, sanitizeFrags=False):
+        params = rdDistGeom.ETKDGv3()
+        params.randomSeed = 1
+        params.useRandomCoords = True
+        params.timeout = ceil(_pkasso_seconds_remaining(deadline))
+        params.trackFailures = True
+        with rdBase.BlockLogs():
+            result = rdDistGeom.EmbedMolecule(fragment, params)
+        if params.GetFailureCounts()[int(rdDistGeom.EmbedFailureCauses.EXCEEDED_TIMEOUT)]:
+            raise PKassoScanTimeout
+        if result != 0:
+            return False
+    return True
+
+
+@contextmanager
+def _cache_pkasso_embedding(
+    cache: dict[bytes, bool], deadline: float,
+) -> Generator[None, None, None]:
+    """Reuse fixed-seed embedding checks within the shared scan budget."""
+    from pkasso import main as pkasso_main
+
+    # pKasso exposes no cache hook. Restore its private validator before yielding
+    # a scan result, and serialize access if two project scans share a process.
+    with _PKASSO_EMBEDDING_LOCK:
+        check_embedding = getattr(pkasso_main, "_can_embed_with_stereochemistry", None)
+        if check_embedding is None:
+            yield
+            return
+
+        scan_thread = get_ident()
+
+        def cached_check(mol: Chem.Mol) -> bool:
+            if get_ident() != scan_thread:
+                return check_embedding(mol)
+            key = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
+            if key not in cache:
+                cache[key] = _can_embed_within_pkasso_budget(mol, deadline)
+            return cache[key]
+
+        pkasso_main._can_embed_with_stereochemistry = cached_check
         try:
-            mol = Chem.RemoveHs(Chem.Mol(mol_in), sanitize=False)
-            try:
-                Chem.SanitizeMol(mol)
-            except Exception:
-                return MolscrubProtonation.InputTemplate(
-                    ok=False,
-                    error_kind="rdkit_input_sanitize_failed",
-                )
+            yield
+        finally:
+            pkasso_main._can_embed_with_stereochemistry = check_embedding
 
-            for atom in mol.GetAtoms():
-                if atom.GetAtomicNum() == 1:
-                    continue
-                atom.SetIntProp("ccd_origin_idx", int(atom.GetIdx()))
 
-            canonical_smiles = Chem.MolToSmiles(
-                mol, isomericSmiles=True, canonical=True
-            )
-            if not canonical_smiles:
-                return MolscrubProtonation.InputTemplate(
-                    ok=False,
-                    error_kind="empty_input_canonical_smiles",
-                )
+def select_pkasso_state(
+    smiles: tuple[str, ...], mols: tuple[Chem.Mol, ...],
+) -> tuple[str, Chem.Mol, float, list[str]]:
+    """Choose the canonical isomeric SMILES that sorts first within the top population band."""
+    candidates = []
+    for form, molecule in zip(smiles, mols, strict=True):
+        # pKasso stores the population before renormalizing the exported set.
+        population = float(molecule.GetProp("Probability"))
+        if not 0.0 < population <= 1.0 + 1e-12:
+            raise ValueError(f"invalid microstate population: {population}")
+        candidates.append((population, form, molecule))
+    if not candidates:
+        raise ValueError("pKasso returned no predicted states")
+    minimum = max(value for value, _, _ in candidates) * PKASSO_TOP_FRACTION
+    tied = [state for state in candidates if state[0] >= minimum]
+    population, chosen, molecule = min(tied, key=lambda state: (state[1], -state[0]))
+    alternatives = sorted({form for _, form, _ in tied if form != chosen})
+    return chosen, molecule, population, alternatives
 
-            return MolscrubProtonation.InputTemplate(
-                ok=True,
-                mol_noH=mol,
-                canonical_smiles=canonical_smiles,
-            )
-        except Exception:
-            return MolscrubProtonation.InputTemplate(
-                ok=False,
-                error_kind="molscrub_input_template_exception",
-            )
 
-    @staticmethod
-    def protonate(
-        mol_in: Chem.Mol,
-        pH: float,
-    ) -> "MolscrubProtonation.Result":
-        """
-        Apply molscrub acid/base corrections and return one state for pH.
-        molscrub's native API can return both states when pH == pKa.  
-        This wrapper instead applies a deterministic choice per reaction:
-            - pH <= pKa  -> protonated side of the reaction
-            - pH > pKa   -> deprotonated side of the reaction
-        """
-        conjugator = MolscrubProtonation._conjugator()
-        if conjugator is None:
-            return MolscrubProtonation.Result(ok=False, error_kind="molscrub_unavailable")
+def pkasso_scan_reader(
+    mol: Chem.Mol, ph_grid: list[float], *, cutoff_export: float = PKASSO_TOP_FRACTION, **options,
+):
+    """Materialize pH states, retrying an expanded export failure at the exact maximum."""
+    from pkasso import scan_pH
+
+    # Keep accepting older validator configs that set the cutoff to exactly 1.
+    if PKASSO_TOP_FRACTION < cutoff_export <= 1.0:
+        cutoff_export = PKASSO_TOP_FRACTION
+    scan = scan_pH(mol, pHs=ph_grid, cutoff_export=cutoff_export, **options)
+    strict_scan = None
+
+    def molecule_at(ph: float):
+        nonlocal strict_scan
         try:
-            input_template = MolscrubProtonation.prepare_input_template(mol_in)
-            if not input_template.ok or input_template.mol_noH is None:
-                return MolscrubProtonation.Result(
-                    ok=False,
-                    error_kind=input_template.error_kind or "molscrub_input_template_failed",
-                )
-
-            mol = input_template.mol_noH
-            for reaction in conjugator.pka_reactions:
-                chosen_rxn = (
-                    reaction["rxn_gain_h"]
-                    if float(pH) <= float(reaction["pka"])
-                    else reaction["rxn_lose_h"]
-                )
-                product = Chem.Mol(mol)
-                if chosen_rxn is not None:
-                    product = _convert_exhaustive_safe(product, chosen_rxn)
-                mol = product
-
-            mol_no_h = Chem.RemoveHs(Chem.Mol(mol), sanitize=False)
-            try:
-                Chem.SanitizeMol(mol_no_h)
-            except Exception:
-                return MolscrubProtonation.Result(
-                    ok=False,
-                    error_kind="rdkit_noh_sanitize_failed",
-                )
-
-            smiles_can = Chem.MolToSmiles(
-                mol_no_h, isomericSmiles=True, canonical=True
+            return scan.molecule_at(ph)
+        except (ValueError, RuntimeError) as exc:
+            distribution = scan.microstate_distributions.get(ph)
+            if distribution is None:
+                raise
+            frequencies = distribution.state_freqs
+            peak = max(frequencies)
+            minimum = peak * cutoff_export
+            if not any(minimum <= value < peak for value in frequencies):
+                raise
+            if strict_scan is None:
+                strict_scan = scan_pH(mol, pHs=ph_grid, cutoff_export=1.0, **options)
+            result = strict_scan.molecule_at(ph)
+            logging.getLogger("pkasso").warning(
+                "pH %.1f: used the exact-maximum export after the wider export failed: %s", ph, exc,
             )
-            if not smiles_can:
-                return MolscrubProtonation.Result(
-                    ok=False,
-                    error_kind="empty_canonical_smiles",
-                )
-            return MolscrubProtonation.Result(
-                ok=True,
-                mol_noH=mol_no_h,
-                canonical_smiles=smiles_can,
-            )
-        except Exception:
-            return MolscrubProtonation.Result(ok=False, error_kind="molscrub_exception")
+            return result
+
+    return molecule_at
 
 
-def _convert_exhaustive_safe(mol: Chem.Mol, rxn) -> Chem.Mol:
-    """
-    Apply a molscrub reaction exhaustively while preserving the input on failure.
-
-    This mirrors molscrub's own "convert_exhaustive" policy but keeps the
-    implementation local so the deterministic single-state wrapper does not
-    depend on internal non-exported functions.
-    """
-    products_list = rxn.RunReactants((mol,), maxProducts=1)
-    if len(products_list) == 0:
-        return mol
-    if len(products_list) != 1:
-        raise RuntimeError(
-            f"RunReactants(maxProducts=1) returned {len(products_list)} products"
-        )
-    product = products_list[0][0]
-    _propagate_reaction_origin_indices(mol, product)
+def scan_with_pkasso(
+    mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None], *, deadline: float | None = None
+) -> Iterator[tuple[float, str, Chem.Mol]]:
+    """Yield the predominant state for each pH using MolGpKa."""
+    library_logger = logging.getLogger("pkasso")
+    handler = _PKassoWarnings()
+    level = library_logger.level
+    propagate = library_logger.propagate
+    library_logger.setLevel(min(library_logger.getEffectiveLevel(), logging.WARNING))
+    library_logger.propagate = False
+    library_logger.addHandler(handler)
     try:
-        Chem.SanitizeMol(product)
-    except (Chem.AtomValenceException, Chem.KekulizeException):
-        return mol
-    return _convert_exhaustive_safe(product, rxn)
-
-
-def _propagate_reaction_origin_indices(reactant: Chem.Mol, product: Chem.Mol) -> None:
-    """
-    Carry original CCD atom indices through an RDKit reaction product.
-
-    RDKit product old_mapno values come from the reaction SMARTS map labels,
-    not from the atom-map numbers already present on the reactant molecule.  The
-    stable link back to the immediate reactant is react_atom_idx; each
-    intermediate reactant carries ccd_origin_idx so recursive reactions keep
-    the original CCD lineage.
-    """
-    for atom in product.GetAtoms():
-        if not atom.HasProp("react_atom_idx"):
-            continue
-        try:
-            react_idx = int(atom.GetProp("react_atom_idx"))
-        except Exception:
-            continue
-        if react_idx < 0 or react_idx >= reactant.GetNumAtoms():
-            continue
-        source = reactant.GetAtomWithIdx(react_idx)
-        if source.HasProp("ccd_origin_idx"):
+        if deadline is None:
+            deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
+        molecule_at = pkasso_scan_reader(
+            mol,
+            ph_grid,
+            model={"molgpka": {}},
+            strip_fragments=False,
+            tautomer_search=False,
+            nthreads=1,
+        )
+        # pKasso 0.6.5 signals the site-limit fallback only through its logger.
+        if any("Returning processed input molecule." in message for message in handler.messages):
+            raise PKassoPredictionError("pKasso exceeded its protonation-site limit")
+        embedding_cache: dict[bytes, bool] = {}
+        for ph in ph_grid:
             try:
-                atom.SetIntProp("ccd_origin_idx", int(source.GetProp("ccd_origin_idx")))
-            except Exception:
-                pass
+                _pkasso_seconds_remaining(deadline)
+                with _cache_pkasso_embedding(embedding_cache, deadline):
+                    result = molecule_at(float(ph))
+                _pkasso_seconds_remaining(deadline)
+                smiles, predicted, _, _ = select_pkasso_state(result.smiles, result.mols)
+                yield ph, smiles, predicted
+            except PKassoScanTimeout as exc:
+                raise PKassoScanTimeout(
+                    f"pKasso reached its {_PKASSO_SCAN_TIMEOUT_SECONDS}-second scan limit at pH {ph:.1f}"
+                ) from exc
+            except Exception as exc:
+                warn(f"pH {ph:.1f}: {type(exc).__name__}: {exc}")
+    finally:
+        library_logger.removeHandler(handler)
+        library_logger.setLevel(level)
+        library_logger.propagate = propagate
+        for message in dict.fromkeys(handler.messages):
+            warn(message)
+
+
+_pkasso_pool: ProcessPoolExecutor | None = None
+_pkasso_pool_lock = Lock()
+
+
+def _initialize_pkasso_process(parent_pid: int) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform == "linux":
+        # Stop the scan if the generator kills its worker on Ctrl+C.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) == -1:  # PR_SET_PDEATHSIG
+            raise OSError(ctypes.get_errno(), "Could not set the pKasso parent-death signal")
+        if os.getppid() != parent_pid:
+            os._exit(1)
+
+
+def _run_pkasso_scan(molecule: bytes, ph_grid: list[float], deadline: float):
+    warnings = []
+    try:
+        states = scan_with_pkasso(Chem.Mol(molecule), ph_grid, warnings.append, deadline=deadline)
+        outcome = [(ph, smiles, mol.ToBinary(Chem.PropertyPickleOptions.AllProps)) for ph, smiles, mol in states]
+    except (PKassoScanTimeout, PKassoPredictionError) as exc:
+        outcome = exc
+    except Exception as exc:
+        outcome = RuntimeError(f"{type(exc).__name__}: {exc}")
+    return outcome, warnings
+
+
+def _stop_pkasso_pool() -> None:
+    global _pkasso_pool
+    pool, _pkasso_pool = _pkasso_pool, None
+    if pool is not None:
+        # Python 3.12 has no public API to kill an executor worker.
+        for process in list(pool._processes.values()):
+            process.kill()
+        pool.shutdown(cancel_futures=True)
+
+
+# A generator worker must close its inner pool before joining its children.
+Finalize(None, _stop_pkasso_pool, exitpriority=1)
+
+
+def scan_with_pkasso_deadline(
+    mol: Chem.Mol, ph_grid: list[float], warn: Callable[[str], None]
+) -> list[tuple[float, str, Chem.Mol]]:
+    """Return a complete scan or raise so the generator can use fixed CCD."""
+    global _pkasso_pool
+    molecule = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
+    with _pkasso_pool_lock:
+        if _pkasso_pool is None:
+            _pkasso_pool = ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+                initializer=_initialize_pkasso_process, initargs=(os.getpid(),),
+            )
+        deadline = monotonic() + _PKASSO_SCAN_TIMEOUT_SECONDS
+        try:
+            future = _pkasso_pool.submit(_run_pkasso_scan, molecule, ph_grid, deadline)
+            outcome, warnings = future.result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError as exc:
+            _stop_pkasso_pool()
+            raise PKassoScanTimeout(f"pKasso reached its {_PKASSO_SCAN_TIMEOUT_SECONDS:g}-second scan limit") from exc
+        except BaseException:
+            _stop_pkasso_pool()
+            raise
+
+    for warning in warnings:
+        warn(warning)
+    if isinstance(outcome, Exception):
+        raise outcome
+    return [(ph, smiles, Chem.Mol(molecule)) for ph, smiles, molecule in outcome]
+
+
+def validate_pkasso_backend() -> None:
+    """Exercise MolGpKa initialization and prediction on a small ampholyte."""
+    warnings: list[str] = []
+    probe = Chem.MolFromSmiles("NCC(=O)O")
+    if not scan_with_pkasso_deadline(probe, [7.0], warnings.append):
+        detail = "; ".join(warnings) or "No usable state returned for the startup probe"
+        raise PKassoPredictionError(detail)

@@ -8,7 +8,7 @@ import logging
 import os
 from typing import Dict, List, Mapping, Optional, Tuple
 
-from rdkit import Chem
+from rdkit import Chem, rdBase
 from rdkit.Chem.rdchem import BondType
 
 from .constants import DeviationCode, ProtonationSource
@@ -29,6 +29,17 @@ from .utils import (
     state_id_from_text,
 )
 from .visual_debug import VisualDebugSession
+
+
+def _keep_rdkit_message(record: logging.LogRecord) -> bool:
+    message = record.getMessage().split("] ", 1)[-1]
+    return record.levelno != logging.WARNING or message != "unsupported number of radical electrons 4"
+
+
+def configure_rdkit_logging() -> None:
+    """Filter the repeated CXSMILES hashing warning in generator workers."""
+    rdBase.LogToPythonLogger()
+    logging.getLogger("rdkit").addFilter(_keep_rdkit_message)
 
 
 class _ListHandler(logging.Handler):
@@ -122,7 +133,7 @@ class WorkerResult:
     reason: Optional[str] 
     extra: Optional[str]
     log_records: List[Tuple[int, str]] # log messages collected
-    deviation_warnings: List[Tuple[str, str]] # structured warnings
+    deviation_warnings: List[Tuple[str, str]] # structured diagnostics, including informational codes
     report_info: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
@@ -155,9 +166,12 @@ def _expected_hydrogen_count(state: Mapping[str, object], comp: CCDCompound) -> 
 
 
 def _count_incomplete_h_geometry_entries(
-    rec: Mapping[str, object], comp: CCDCompound
+    rec: Mapping[str, object],
+    comp: CCDCompound,
+    omitted_h_counts: Optional[Mapping[str, int]] = None,
 ) -> Tuple[int, int]:
-    """Return incomplete emitted entries and missing expected H entries."""
+    """Count incomplete entries and unexpected omissions."""
+    omitted_h_counts = omitted_h_counts or {}
     partial_count = 0
     missing_count = 0
     states = rec.get("states")
@@ -173,16 +187,28 @@ def _count_incomplete_h_geometry_entries(
                 partial_count += 1
                 continue
             emitted_count += 1
+            angle = h_entry.get("bond_angle_deg")
+            dihedral = h_entry.get("dihedral_deg")
+            dihedral_ref = h_entry.get("dihedral_ref_atom")
+            # At the database's four-decimal angle precision, 0° and 180° need no dihedral.
+            linear = (
+                angle is not None
+                and 0 <= angle <= 180
+                and round(angle, 4) in (0, 180)
+                and dihedral is None
+                and dihedral_ref is None
+            )
             if (
                 h_entry.get("bonded_atom") is None
                 or h_entry.get("bond_length") is None
                 or h_entry.get("angle_ref_atom") is None
-                or h_entry.get("bond_angle_deg") is None
-                or h_entry.get("dihedral_ref_atom") is None
-                or h_entry.get("dihedral_deg") is None
+                or angle is None
+                or (not linear and (dihedral is None or dihedral_ref is None))
             ):
                 partial_count += 1
-        missing_count += max(_expected_hydrogen_count(state, comp) - emitted_count, 0)
+        omitted_count = omitted_h_counts.get(str(state.get("state_id")), 0)
+        expected_count = _expected_hydrogen_count(state, comp) - omitted_count
+        missing_count += max(expected_count - emitted_count, 0)
     return partial_count, missing_count
 
 
@@ -275,9 +301,11 @@ def _process_one_impl(task: Tuple) -> WorkerResult:
         status: str,
         reason: Optional[str],
         extra: Optional[str] = None,
+        *,
+        omitted_h_counts: Optional[Mapping[str, int]] = None,
     ) -> WorkerResult:
         partial_h_geometry_count, missing_h_geometry_count = (
-            _count_incomplete_h_geometry_entries(rec, comp)
+            _count_incomplete_h_geometry_entries(rec, comp, omitted_h_counts)
         )
         if partial_h_geometry_count or missing_h_geometry_count:
             details = []
@@ -368,13 +396,16 @@ def _process_one_impl(task: Tuple) -> WorkerResult:
         rec: Mapping[str, object],
         *,
         ok_extra: Optional[str] = None,
+        omitted_h_counts: Optional[Mapping[str, int]] = None,
     ) -> WorkerResult:
         metadata = rec.get("metadata")
         metadata_map = metadata if isinstance(metadata, Mapping) else {}
         processing_status = str(metadata_map.get("processing_status") or "error")
         write_record_json(rec)
         if processing_status == "ok":
-            result = finish_from_record(rec, "ok", None, ok_extra)
+            result = finish_from_record(
+                rec, "ok", None, ok_extra, omitted_h_counts=omitted_h_counts
+            )
             logger.info("%s ok (states=%s)", cid, result.report_info.get("states", "?"))
             return result
 
@@ -492,6 +523,7 @@ def _process_one_impl(task: Tuple) -> WorkerResult:
         return write_and_finish_metadata_record(
             rec,
             ok_extra=f"states={unique_states}",
+            omitted_h_counts=processor.omitted_h_counts,
         )
     except Exception as exc:
         msg = f"exception:{type(exc).__name__}"
